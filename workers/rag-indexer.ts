@@ -34,8 +34,13 @@
  * fonte confiável — e nunca de conteúdo de usuário (CLAUDE.md §multi-tenancy).
  */
 
-import { embedText, SemChaveDeEmbeddingError } from "@/lib/ai/embed";
+import { embedTexts, SemChaveDeEmbeddingError } from "@/lib/ai/embed";
 import {
+  AVISO_SERVICO_COMPATIVEL_SEM_CHAVE,
+  BindingDeEmbeddingIlegivelError,
+  FamiliaDaBaseIlegivelError,
+  modeloDeEmbedding,
+  pontoEscolheuServicoCompativel,
   resolverChaveDeEmbedding,
   type ChaveDeEmbedding,
 } from "@/lib/ai/embeddings/chave";
@@ -43,6 +48,7 @@ import { acquireDebounce } from "@/lib/ai/rag/debounce";
 import { chunkText, computeContentHash } from "@/lib/ai/rag/chunker";
 import { canonizarTipoDeFonte } from "@/lib/ai/rag/tipos-de-fonte";
 import { extrairTextoDoArquivo, ErroDeExtracao } from "@/lib/ai/rag/ingest/documento";
+import { caminhoDaOrganizacao } from "@/lib/ai/knowledge/caminho-do-arquivo";
 import { estimateTokens } from "@/lib/ai/runtime/history";
 import { formatProductForRag, type NuvemshopProduct } from "@/lib/ai/rag/format-product";
 import {
@@ -54,6 +60,7 @@ import {
 import type { EventRow, HandlerResult } from "@/lib/event-log/dispatcher";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { NuvemshopApiClient } from "@/lib/nuvemshop/api-client";
+import { credenciaisDaLoja } from "@/lib/nuvemshop/credenciais";
 
 const DEBOUNCE_TTL_SEC = 30;
 const LAG_WARN_MS = 5 * 60 * 1000;
@@ -73,7 +80,15 @@ interface FonteRow {
   status: string;
   is_active: boolean;
   source_metadata: Record<string, unknown> | null;
+  /** Hash do conteúdo indexado por último — base do pulo incremental (0409). */
+  content_hash: string | null;
+  last_index_status: string | null;
+  active_kb_version_id: string | null;
 }
+
+/** As colunas de `FonteRow` — um só lugar para as três leituras da fonte. */
+const COLUNAS_DA_FONTE =
+  "id, organization_id, agent_id, source_type, name, status, is_active, source_metadata, content_hash, last_index_status, active_kb_version_id";
 
 /** Um pedaço pronto para virar vetor. */
 interface Pedaco {
@@ -82,7 +97,7 @@ interface Pedaco {
 }
 
 type Resultado =
-  | { tipo: "ok"; versionId: string; chunks: number }
+  | { tipo: "ok"; versionId: string; chunks: number; contentHash: string }
   | { tipo: "pulado"; motivo: string }
   | { tipo: "erro"; detalhe: string }
   | { tipo: "sem_chave" };
@@ -96,12 +111,13 @@ async function carregarFonte(
   sourceId: string,
 ): Promise<FonteRow | null> {
   const admin = createAdminClient();
-  const { data } = await admin
+  const { data, error } = await admin
     .from("ai_knowledge_sources")
-    .select("id, organization_id, agent_id, source_type, name, status, is_active, source_metadata")
+    .select(COLUNAS_DA_FONTE)
     .eq("id", sourceId)
     .eq("organization_id", organizationId)
     .maybeSingle();
+  if (error) throw new Error(`knowledge_source_read_failed: ${error.code}`);
   return (data as FonteRow | null) ?? null;
 }
 
@@ -215,6 +231,10 @@ async function pedacosDeDocumento(fonte: FonteRow): Promise<Pedaco[]> {
   };
   const blobPath = meta.blob_path;
   if (!blobPath) throw new ErroDeExtracao("a fonte não aponta para nenhum arquivo");
+  // O download é com o admin client, que não olha a pasta: este worker só lê
+  // o arquivo da organização dona da fonte.
+  if (!caminhoDaOrganizacao(blobPath, fonte.organization_id))
+    throw new ErroDeExtracao("o arquivo está fora da pasta desta organização");
 
   const { texto, extensao } = await extrairTextoDoArquivo(blobPath, meta.ext);
   return chunkText(texto, { maxChars: 1600, overlapChars: 200 }).map((c) => ({
@@ -228,12 +248,13 @@ async function pedacosDeDocumento(fonte: FonteRow): Promise<Pedaco[]> {
 }
 
 /** Catálogo: os produtos já sincronizados desta organização. */
-async function pedacosDeCatalogo(fonte: FonteRow, productId?: string): Promise<Pedaco[]> {
-  const produtos = productId
-    ? [await buscarProdutoNaLoja(fonte.organization_id, productId)].filter(
-        (p): p is NuvemshopProduct => p !== null,
-      )
-    : [];
+async function pedacosDeCatalogo(fonte: FonteRow): Promise<Pedaco[]> {
+  // SEMPRE a loja INTEIRA, e isso é o invariante desta fonte: cada indexação
+  // publica uma versão nova que substitui a anterior, e a busca só enxerga a
+  // ativa. Uma versão montada com um produto só apagaria os outros do acervo,
+  // sem erro nenhum. A função nem aceita um produto avulso para que não exista
+  // caminho que leve a isso.
+  const produtos = await listarCatalogoDaLoja(fonte.organization_id);
 
   const pedacos: Pedaco[] = [];
   for (const p of produtos) {
@@ -247,58 +268,99 @@ async function pedacosDeCatalogo(fonte: FonteRow, productId?: string): Promise<P
   return pedacos;
 }
 
-async function buscarProdutoNaLoja(
-  organizationId: string,
-  productId: string,
-): Promise<NuvemshopProduct | null> {
+/**
+ * O catálogo inteiro, para a carga inicial de uma loja recém-conectada.
+ *
+ * Paginado, com teto de propósito. O limite não é a API da loja: é o reaper do
+ * drain, que devolve à fila evento em `processing` há mais de 10 minutos.
+ * Passar dessa janela não deixa a carga lenta — faz DOIS workers indexarem a
+ * mesma fonte, com o embedding pago em dobro e corrida na ativação da versão.
+ *
+ * A primeira versão deste teto declarava 2 mil produtos e NÃO os entregava: os
+ * embeddings saíam um a um, a 200-400 ms por pedaço, e cada produto rende um ou
+ * dois pedaços. Dá de 6,7 min (2000 × 1 × 0,2 s) a 26,7 min (2000 × 2 × 0,4 s)
+ * contra uma janela de 10. No pior caso a janela só comportava ~750 produtos, e
+ * menos que isso contando a ida ao banco por trecho, que o laço antigo também
+ * fazia uma a uma.
+ *
+ * Agora os embeddings vão em lote (`TRECHOS_POR_LOTE`), que é o que faz 2 mil
+ * produtos caberem de fato: ~40 chamadas de 100 textos, da ordem de segundos
+ * cada (o 200-400 ms era o custo de UM texto), mais ~40 idas ao banco. Sobra
+ * folga larga nos 10 minutos.
+ *
+ * O teto segue em 10 páginas porque a janela não mudou, e o que passar disso
+ * FALHA com a conta na mensagem, em vez de virar catálogo pela metade publicado
+ * como completo. Loja maior precisa de carga com cursor entre execuções, que é
+ * trabalho próprio e está registrado como tal.
+ */
+/** 10 páginas de 200 = 2 mil produtos. Ver o porquê do teto acima. */
+const TETO_DE_PAGINAS = 10;
+
+/**
+ * Trechos por chamada de embedding.
+ *
+ * É o que faz o teto de 2 mil produtos ser verdadeiro em vez de declarado: o
+ * `embedMany` do AI SDK divide a lista conforme o limite do provedor e
+ * paraleliza as partes, então o lote de 100 troca ~4 mil chamadas HTTP em série
+ * por ~40, e isso cabe na janela de 10 minutos do reaper — o limite que o teto
+ * pequeno existia para respeitar.
+ *
+ * 100 não é número redondo: é o `maxEmbeddingsPerCall` do `@ai-sdk/google`
+ * (o da OpenAI é 2048). Ou seja, é o maior valor que ainda é UMA chamada HTTP
+ * nos dois provedores, e é disso que as ~40 chamadas dependem. Subir daqui não
+ * quebra, porque o `embedMany` fatia sozinho, mas invalida a conta acima.
+ */
+const TRECHOS_POR_LOTE = 100;
+
+async function listarCatalogoDaLoja(organizationId: string): Promise<NuvemshopProduct[]> {
   const creds = await credenciaisDaLoja(organizationId);
   if (!creds) {
     console.warn("[rag-indexer] loja não conectada para a org", organizationId);
-    return null;
+    return [];
   }
-  try {
-    const client = new NuvemshopApiClient({
-      storeId: creds.storeId,
-      accessToken: creds.accessToken,
-    });
-    return (await client.get<NuvemshopProduct>(`/products/${productId}`)) ?? null;
-  } catch (err) {
-    console.warn(
-      "[rag-indexer] busca do produto falhou",
-      productId,
-      err instanceof Error ? err.message : String(err),
-    );
-    return null;
+  const client = new NuvemshopApiClient({
+    storeId: creds.storeId,
+    accessToken: creds.accessToken,
+  });
+  const todos: NuvemshopProduct[] = [];
+  for (let pagina = 1; pagina <= TETO_DE_PAGINAS; pagina += 1) {
+    let lote: NuvemshopProduct[];
+    try {
+      lote = await client.get<NuvemshopProduct[]>(`/products?per_page=200&page=${pagina}`);
+    } catch (err) {
+      // ERRO SOBE, e não `break`.
+      //
+      // O `break` fazia pior do que parecia: com a página 1 falhando (429, 5xx,
+      // rede), `[]` é indistinguível de "loja sem produtos" e o evento era
+      // marcado consumido para sempre; com uma página do meio falhando, um
+      // catálogo truncado era ATIVADO como se estivesse completo, e o
+      // `content_hash` do truncado fazia a carga seguinte ser pulada por
+      // "sem_mudanca". Não existe "próxima sincronização completa o resto": o
+      // único emissor de carga inteira é a conexão.
+      //
+      // Deixando subir, o drain reagenda com backoff e, no limite, abre aviso
+      // crítico. Barulho é o desfecho certo aqui.
+      throw new Error(
+        `catálogo incompleto: página ${pagina} falhou (${
+          err instanceof Error ? err.message : String(err)
+        })`,
+      );
+    }
+    if (!Array.isArray(lote)) {
+      throw new Error(`catálogo incompleto: página ${pagina} não contém uma lista de produtos`);
+    }
+    if (lote.length === 0) return todos;
+    todos.push(...lote);
+    if (lote.length < 200) return todos;
   }
-}
-
-async function credenciaisDaLoja(
-  organizationId: string,
-): Promise<{ accessToken: string; storeId: string } | null> {
-  const admin = createAdminClient();
-
-  const { data, error } = await admin
-    .from("tenant_integrations")
-    .select("id, organization_id, provider, store_metadata")
-    .eq("organization_id", organizationId)
-    .eq("provider", "nuvemshop")
-    .eq("status", "active")
-    .maybeSingle();
-
-  if (error || !data) return null;
-
-  const meta = (data as { store_metadata: Record<string, unknown> | null }).store_metadata ?? {};
-  const storeId = String(meta["store_id"] ?? meta["id"] ?? "");
-  if (!storeId) return null;
-
-  const { data: decrypted, error: decErr } = await admin.rpc("fn_decrypt_oauth" as never, {
-    p_organization_id: organizationId,
-    p_integration_id: (data as { id: string }).id,
-  } as never);
-
-  if (decErr || !decrypted) return null;
-  const accessToken = String(decrypted);
-  return accessToken ? { accessToken, storeId } : null;
+  // Chegou ao teto com a página cheia: há mais loja do que esta carga alcança.
+  // Devolver o que veio publicaria um catálogo truncado como se fosse a loja
+  // inteira, e o `content_hash` do truncado faria a carga seguinte ser pulada
+  // por "sem_mudanca" — o erro que se conserta sozinho nunca, porque ninguém vê.
+  throw new Error(
+    `catálogo maior que o teto desta carga: ${todos.length} produtos em ${TETO_DE_PAGINAS} páginas. ` +
+      "Loja desse tamanho precisa de carga com cursor entre execuções.",
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -313,11 +375,16 @@ async function credenciaisDaLoja(
  * material antigo em vez de ficar sem material nenhum. E **nunca ativa versão
  * vazia** — trocar um acervo que funcionava por um acervo vazio é pior que a
  * indexação ter falhado.
+ *
+ * O "se algo falhar" inclui o UPSERT de um trecho: antes, o erro de gravação
+ * virava só `console.warn` e, com pelo menos um trecho gravado, a versão era
+ * marcada pronta e ativada — um índice com buracos entrava no ar sem ninguém
+ * saber. Agora qualquer trecho não gravado derruba a indexação inteira: a
+ * versão falha com o motivo e a anterior segue ativa.
  */
-async function indexarFonte(
+export async function indexarFonte(
   fonte: FonteRow,
   chave: ChaveDeEmbedding,
-  extra: { productId?: string },
 ): Promise<Resultado> {
   const tipo = canonizarTipoDeFonte(fonte.source_type);
   if (tipo === null) {
@@ -334,7 +401,7 @@ async function indexarFonte(
         pedacos = await pedacosDeDocumento(fonte);
         break;
       case "catalogo":
-        pedacos = await pedacosDeCatalogo(fonte, extra.productId);
+        pedacos = await pedacosDeCatalogo(fonte);
         break;
       case "conversas":
         // A ingestão anonimizada tem pipeline próprio (cron
@@ -343,7 +410,20 @@ async function indexarFonte(
     }
   } catch (err) {
     if (err instanceof ErroDeExtracao) {
-      return { tipo: "erro", detalhe: err.message };
+      // A mensagem é a chave estável; a causa mora em `detalhe`. Aqui é o
+      // único registro da falha numa reindexação — o cartão da fonte e o aviso
+      // da Central mostram este texto como está, sem traduzir —, então gravar
+      // só a chave apagaria a causa.
+      //
+      // Quem preenche `detalhe` hoje é o erro do Storage e a extensão
+      // desconhecida (`lib/ai/rag/ingest/documento.ts:78-92`). A mensagem do
+      // parser de PDF não chega: `extractPdfText` embrulha toda falha em
+      // `PdfExtractError`, e o ramo que casa com ela (`documento.ts:103-108`)
+      // não repassa causa — é o #1061 que abre esse ramo, não este código.
+      return {
+        tipo: "erro",
+        detalhe: err.detalhe ? `${err.message} (${err.detalhe})` : err.message,
+      };
     }
     return { tipo: "erro", detalhe: err instanceof Error ? err.message : String(err) };
   }
@@ -352,11 +432,35 @@ async function indexarFonte(
     return { tipo: "pulado", motivo: "sem_conteudo_para_indexar" };
   }
 
+  // ─── Pulo incremental ──────────────────────────────────────────────────────
+  // Se o conteúdo NÃO mudou, já está `success` e a versão ativa foi indexada com
+  // o MESMO modelo de embedding, não há nada a fazer — e "Preparar tudo" deixa de
+  // reembedar o que não mudou. Trocar de modelo cai fora da condição e reindexa:
+  // é isto que faz a troca de provedor refazer a base inteira.
+  const modelo = modeloDeEmbedding(chave.provedor);
+  const hashDoConteudo = computeContentHash(pedacos.map((p) => p.content).join("\n---\n"));
+  if (
+    fonte.content_hash === hashDoConteudo &&
+    fonte.last_index_status === "success" &&
+    fonte.active_kb_version_id !== null
+  ) {
+    const { data: versaoAtiva } = await createAdminClient()
+      .from("ai_knowledge_versions")
+      .select("embedding_model")
+      .eq("id", fonte.active_kb_version_id)
+      .eq("organization_id", fonte.organization_id)
+      .maybeSingle();
+    if ((versaoAtiva as { embedding_model?: string } | null)?.embedding_model === modelo) {
+      return { tipo: "pulado", motivo: "sem_mudanca" };
+    }
+  }
+
   const { versionId, versionNumber } = await createKnowledgeVersion({
     organizationId: fonte.organization_id,
     knowledgeSourceId: fonte.id,
     agentId: fonte.agent_id,
     sourceType: tipo,
+    embeddingModel: modelo,
   });
 
   console.warn(
@@ -365,53 +469,84 @@ async function indexarFonte(
 
   const admin = createAdminClient();
   let gravados = 0;
+  // Trecho que não gravou NÃO pode seguir para a ativação: a versão fica
+  // incompleta e a anterior — que funciona — é quem deve continuar no ar.
+  const falhas: Array<{ de: number; ate: number; mensagem: string }> = [];
 
-  for (let i = 0; i < pedacos.length; i++) {
-    const p = pedacos[i]!;
-    let embedding: number[];
+  // EM LOTES, e nao um-a-um. O laco sequencial era o teto real da indexacao:
+  // a 200-400 ms por pedaco, mil produtos passavam da janela de 10 minutos que
+  // o reaper do drain usa para devolver evento a fila, e o efeito nao era carga
+  // lenta — eram DOIS workers na mesma fonte, embedding pago em dobro e corrida
+  // na ativacao da versao. `embedTexts` manda o lote numa chamada e o upsert vai
+  // junto, com uma ida ao banco por lote em vez de uma por trecho.
+  for (let inicio = 0; inicio < pedacos.length; inicio += TRECHOS_POR_LOTE) {
+    const lote = pedacos.slice(inicio, inicio + TRECHOS_POR_LOTE);
+
+    let embeddings: number[][];
     try {
-      // `chave` já resolvida: sem isto, um documento de 200 trechos decifraria a
+      // `chave` ja resolvida: sem isto, um documento de 200 trechos decifraria a
       // credencial 200 vezes.
-      const r = await embedText(p.content, {
-        organizationId: fonte.organization_id,
-        chave,
-      });
-      embedding = r.embedding;
+      const r = await embedTexts(
+        lote.map((p) => p.content),
+        { organizationId: fonte.organization_id, chave },
+      );
+      embeddings = r.embeddings;
     } catch (err) {
       const detalhe = err instanceof Error ? err.message : String(err);
-      await markVersionFailed(versionId, fonte.organization_id, `embed@${i}: ${detalhe}`);
-      return { tipo: "erro", detalhe: `embedding falhou no trecho ${i}: ${detalhe}` };
+      // A FAIXA, não `inicio`: em lote não se sabe qual trecho o provedor
+      // recusou, e este texto aparece para o cliente no cartão da fonte.
+      // Dizer "trecho 100" quando a culpa pode ser do 173 é mentir com número.
+      const faixa = `${inicio}-${inicio + lote.length - 1}`;
+      await markVersionFailed(versionId, fonte.organization_id, `embed@lote ${faixa}: ${detalhe}`);
+      return { tipo: "erro", detalhe: `embedding falhou no lote ${faixa}: ${detalhe}` };
     }
 
+    const linhas = lote.map((p, j) => ({
+      organization_id: fonte.organization_id,
+      kb_version_id: versionId,
+      knowledge_source_id: fonte.id,
+      position: inicio + j,
+      content: p.content,
+      content_hash: computeContentHash(p.content),
+      token_count: estimateTokens(p.content),
+      embedding: embeddings[j] as unknown as string,
+      metadata: p.metadata,
+    }));
+
     const { error: upErr } = await admin.from("ai_chunks").upsert(
-      {
-        organization_id: fonte.organization_id,
-        kb_version_id: versionId,
-        knowledge_source_id: fonte.id,
-        position: i,
-        content: p.content,
-        content_hash: computeContentHash(p.content),
-        token_count: estimateTokens(p.content),
-        embedding: embedding as unknown as string,
-        metadata: p.metadata,
-      },
-      // A constraint que EXISTE é `ai_chunks_position_unique`
-      // (knowledge_source_id, kb_version_id, position). Como cada indexação cria
-      // uma versão nova, na prática nunca há conflito — o alvo certo é o que faz
+      linhas,
+      // A constraint que EXISTE e `ai_chunks_position_unique`
+      // (knowledge_source_id, kb_version_id, position). Como cada indexacao cria
+      // uma versao nova, na pratica nunca ha conflito — o alvo certo e o que faz
       // o insert passar.
       { onConflict: "knowledge_source_id,kb_version_id,position", ignoreDuplicates: true },
     );
 
     if (upErr) {
-      console.warn(`[rag-indexer] trecho ${i} não gravou:`, upErr.message);
+      // O lote e atomico: se deu erro, nenhuma linha dele entrou. Guardar a
+      // FAIXA, e nao cada posicao, porque com lote de 100 a mensagem de falha
+      // viraria uma lista de cem numeros iguais.
+      falhas.push({ de: inicio, ate: inicio + linhas.length - 1, mensagem: upErr.message });
     } else {
-      gravados++;
+      gravados += linhas.length;
     }
   }
 
   if (gravados === 0) {
     await markVersionFailed(versionId, fonte.organization_id, "nenhum trecho gravado");
     return { tipo: "erro", detalhe: "nenhum_trecho_gravado" };
+  }
+
+  if (falhas.length > 0) {
+    const quantos = falhas.reduce((soma, f) => soma + (f.ate - f.de + 1), 0);
+    await markVersionFailed(
+      versionId,
+      fonte.organization_id,
+      `${quantos} de ${pedacos.length} trechos não gravaram: ${falhas
+        .map((f) => `posições ${f.de}-${f.ate} (${f.mensagem})`)
+        .join("; ")}`,
+    );
+    return { tipo: "erro", detalhe: `trechos_nao_gravados:${quantos}` };
   }
 
   await markVersionReady(versionId, fonte.organization_id, gravados);
@@ -421,7 +556,7 @@ async function indexarFonte(
     versionId,
   });
 
-  return { tipo: "ok", versionId, chunks: gravados };
+  return { tipo: "ok", versionId, chunks: gravados, contentHash: hashDoConteudo };
 }
 
 // ---------------------------------------------------------------------------
@@ -437,7 +572,6 @@ async function indexarFonte(
  */
 async function fonteDoEvento(row: EventRow): Promise<{
   fonte: FonteRow | null;
-  productId?: string;
   motivo?: string;
 }> {
   if (row.event_type === "knowledge_source.updated") {
@@ -447,11 +581,34 @@ async function fonteDoEvento(row: EventRow): Promise<{
     return { fonte, ...(fonte ? {} : { motivo: "fonte_nao_encontrada" }) };
   }
 
-  // nuvemshop.product_synced
-  const productId = String(row.payload["product_id"] ?? "");
-  if (!productId) return { fonte: null, motivo: "evento_sem_product_id" };
+  // nuvemshop.product_synced — o evento diz O QUE mudou, não o que indexar:
+  // a reindexação é sempre da loja inteira (ver `pedacosDeCatalogo`). O
+  // `product_id` serve só para separar evento legítimo de evento malformado.
+  //
+  // `catalogo_inteiro` é a carga inicial, emitida quando a loja acaba de
+  // conectar: ali não existe produto nenhum em mãos, e exigir `product_id`
+  // deixava a conexão nova com um acervo vazio até alguém editar um produto.
+  const catalogoInteiro = row.payload["catalogo_inteiro"] === true;
+  const temProduto = String(row.payload["product_id"] ?? "") !== "";
+  if (!temProduto && !catalogoInteiro) return { fonte: null, motivo: "evento_sem_product_id" };
   const fonte = await garantirFonteDeCatalogo(row.organization_id);
-  return { fonte, productId, ...(fonte ? {} : { motivo: "fonte_de_catalogo_indisponivel" }) };
+  // ── A VERSÃO ATIVA DO CATÁLOGO NUNCA PODE ENCOLHER ───────────────────────
+  //
+  // `indexarFonte` cria uma versão com os pedaços que receber e a ATIVA, e
+  // `activateVersion` desliga a anterior; a busca só enxerga o ponteiro ativo
+  // (`fn_buscar_trechos_das_fontes` filtra `c.kb_version_id =
+  // s.active_kb_version_id`). Indexar UM produto na fonte do catálogo
+  // publicaria uma versão com um item só, e os outros ficariam invisíveis ao
+  // agente — a loja inteira apagada pela edição de um preço, sem erro nenhum.
+  //
+  // Por isso todo evento de produto reindexa o catálogo inteiro. O debounce
+  // junta a rajada de quem edita vários produtos seguidos. Indexação
+  // incremental de verdade (herdar os pedaços da versão ativa e trocar só os do
+  // produto tocado) é o desenho que economiza embedding, e é trabalho próprio.
+  //
+  // `product_id` segue no payload de propósito: o log do turno diz qual edição
+  // disparou a carga.
+  return { fonte };
 }
 
 /**
@@ -461,16 +618,17 @@ async function fonteDoEvento(row: EventRow): Promise<{
  * coluna NOT NULL — todo trecho de catálogo era recusado pelo banco, e o
  * `console.warn` de cada recusa era a única evidência.
  */
-async function garantirFonteDeCatalogo(organizationId: string): Promise<FonteRow | null> {
+async function garantirFonteDeCatalogo(organizationId: string): Promise<FonteRow> {
   const admin = createAdminClient();
 
-  const { data: existente } = await admin
+  const { data: existente, error: readError } = await admin
     .from("ai_knowledge_sources")
-    .select("id, organization_id, agent_id, source_type, name, status, is_active, source_metadata")
+    .select(COLUNAS_DA_FONTE)
     .eq("organization_id", organizationId)
     .eq("source_type", "catalogo")
     .eq("is_active", true)
     .maybeSingle();
+  if (readError) throw new Error(`catalog_source_read_failed: ${readError.code}`);
   if (existente) return existente as FonteRow;
 
   const { data: criada, error } = await admin
@@ -485,13 +643,10 @@ async function garantirFonteDeCatalogo(organizationId: string): Promise<FonteRow
       ingested_at: new Date().toISOString(),
       source_metadata: { criada_automaticamente: true, origem: "nuvemshop" },
     })
-    .select("id, organization_id, agent_id, source_type, name, status, is_active, source_metadata")
+    .select(COLUNAS_DA_FONTE)
     .single();
 
-  if (error) {
-    console.warn("[rag-indexer] não consegui criar a fonte de catálogo:", error.message);
-    return null;
-  }
+  if (error || !criada) throw new Error(`catalog_source_create_failed: ${error?.code ?? "missing_row"}`);
   return criada as FonteRow;
 }
 
@@ -510,7 +665,7 @@ export async function processRagIndexer(row: EventRow): Promise<HandlerResult> {
   }
 
   try {
-    const { fonte, productId, motivo } = await fonteDoEvento(row);
+    const { fonte, motivo } = await fonteDoEvento(row);
     if (!fonte) {
       return { consumer_key: consumerKey, status: "skipped", detail: motivo ?? "fonte_indisponivel" };
     }
@@ -528,18 +683,28 @@ export async function processRagIndexer(row: EventRow): Promise<HandlerResult> {
     // A chave é resolvida UMA vez por indexação — não uma vez por trecho.
     const chave = await resolverChaveDeEmbedding(row.organization_id, "embedding_indexar");
     if (!chave) {
+      // O serviço compatível escolhido sem chave utilizável espera com o motivo
+      // dele: "cadastre uma chave OpenAI" mandaria a pessoa para o provedor que
+      // ela escolheu não usar.
+      const servicoCompativel = await pontoEscolheuServicoCompativel(
+        row.organization_id,
+        "embedding_indexar",
+      );
       await marcarFonte(row.organization_id, fonte.id, {
         last_index_status: "sem_credencial",
-        last_index_error:
-          "Falta uma chave da OpenAI para indexar. Cadastre uma em IA › Credenciais " +
-          "(ou defina OPENAI_API_KEY na instalação) e este material entra sozinho.",
+        last_index_error: servicoCompativel
+          ? AVISO_SERVICO_COMPATIVEL_SEM_CHAVE
+          : "Falta uma chave de embedding para indexar. Cadastre uma chave OpenAI ou OpenRouter " +
+            "em IA › Credenciais e este material entra sozinho.",
       });
       await avisarNaCentral(
         row.organization_id,
         fonte,
         `"${fonte.name}" ainda não entrou na base de conhecimento`,
-        "Falta uma chave da OpenAI para preparar o material. Cadastre uma em IA › Credenciais " +
-          "e a indexação recomeça sozinha — nada do que você enviou foi perdido.",
+        servicoCompativel
+          ? `${AVISO_SERVICO_COMPATIVEL_SEM_CHAVE} Nada do que você enviou foi perdido.`
+          : "Falta uma chave de embedding para preparar o material. Cadastre uma em IA › Credenciais " +
+            "e a indexação recomeça sozinha — nada do que você enviou foi perdido.",
       );
       // `retry` e não `skipped`: o drain conta `skipped` como sucesso e marca o
       // evento consumido para sempre. Quem cadastrasse a chave amanhã não teria
@@ -554,7 +719,7 @@ export async function processRagIndexer(row: EventRow): Promise<HandlerResult> {
 
     await marcarFonte(row.organization_id, fonte.id, { last_index_status: "indexando" });
 
-    const resultado = await indexarFonte(fonte, chave, productId ? { productId } : {});
+    const resultado = await indexarFonte(fonte, chave);
 
     if (resultado.tipo === "ok") {
       await marcarFonte(row.organization_id, fonte.id, {
@@ -562,6 +727,7 @@ export async function processRagIndexer(row: EventRow): Promise<HandlerResult> {
         last_index_error: null,
         last_indexed_at: new Date().toISOString(),
         chunks_count: resultado.chunks,
+        content_hash: resultado.contentHash,
       });
       return {
         consumer_key: consumerKey,
@@ -571,8 +737,12 @@ export async function processRagIndexer(row: EventRow): Promise<HandlerResult> {
     }
 
     if (resultado.tipo === "pulado") {
-      // Não é falha: limpar o `indexando` para a tela não ficar girando.
-      await marcarFonte(row.organization_id, fonte.id, { last_index_status: null });
+      // Não é falha. `sem_mudanca` RESTAURA o `success` (o material já estava
+      // pronto e continua pronto — limpar para null o faria parecer "nunca
+      // indexado"); os demais pulos limpam o `indexando` para a tela não girar.
+      await marcarFonte(row.organization_id, fonte.id, {
+        last_index_status: resultado.motivo === "sem_mudanca" ? "success" : null,
+      });
       return { consumer_key: consumerKey, status: "skipped", detail: resultado.motivo };
     }
 
@@ -596,6 +766,16 @@ export async function processRagIndexer(row: EventRow): Promise<HandlerResult> {
     // o lote inteiro de eventos.
     if (err instanceof SemChaveDeEmbeddingError) {
       return { consumer_key: consumerKey, status: "retry", detail: "sem_chave_de_embedding" };
+    }
+    // Sem saber a família, indexar com qualquer chave pode ativar uma versão da
+    // OUTRA família. Nada é indexado; o evento volta quando o banco responder.
+    if (err instanceof FamiliaDaBaseIlegivelError) {
+      return { consumer_key: consumerKey, status: "retry", detail: "familia_da_base_ilegivel" };
+    }
+    // Sem saber o que o painel escolheu, a escada poderia mandar o material a
+    // um provedor que ninguém escolheu. Nada é indexado; o evento volta depois.
+    if (err instanceof BindingDeEmbeddingIlegivelError) {
+      return { consumer_key: consumerKey, status: "retry", detail: "binding_de_embedding_ilegivel" };
     }
     const detalhe = err instanceof Error ? err.message : String(err);
     console.error("[rag-indexer] erro não tratado:", detalhe);

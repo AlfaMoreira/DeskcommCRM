@@ -3,13 +3,21 @@ import { useRouter, useSearchParams } from "next/navigation";
 
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
+import { RedesSociaisClient } from "./RedesSociaisClient";
+import { CanalBotClient } from "./CanalBotClient";
+import { CanalChatClient } from "./CanalChatClient";
+import { CanalGraphParceiroClient } from "./CanalGraphParceiroClient";
+import { CanalSmsClient } from "./CanalSmsClient";
 import { CanalOficialClient } from "./CanalOficialClient";
 import { CanalParceiroClient } from "./CanalParceiroClient";
 import { CanalVozClient } from "./CanalVozClient";
 import { ConnectionsClient } from "./ConnectionsClient";
 import { TemplatesClient } from "./TemplatesClient";
 import { TemplatesParceiroClient } from "./TemplatesParceiroClient";
+import { TelefoniaClient } from "./TelefoniaClient";
 import { useT } from "@/hooks/i18n/useT";
+import { rotaDeTemplates } from "@/lib/channels/templates-fonte";
+import type { AceiteDoRiscoNoQrNaTela } from "@/lib/instalacao/aceite-do-risco-no-qr";
 
 /**
  * Conexões — TODOS os canais em um lugar só.
@@ -34,25 +42,73 @@ import { useT } from "@/hooks/i18n/useT";
  * apontando a aba certa, e um link colado no chat abre onde deveria. Aba que só
  * existe em `useState` transforma todo link salvo em "abre e procura de novo".
  */
+/** O `?qr=` só vale com o formato de id de canal; qualquer outra coisa é ignorada. */
+export function qrDaUrl(valor: string | null): string | undefined {
+  return valor && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(valor) ? valor : undefined;
+}
+
 export function ConexoesShell({
   wahaConfigured,
   wacallsConfigured,
+  podeCriarAgenteDeVoz,
+  graphParceiro = null,
+  bot = null,
+  sms = false,
+  chat = null,
+  aceiteDoRiscoNoQr,
 }: {
   wahaConfigured: boolean;
   wacallsConfigured: boolean;
+  podeCriarAgenteDeVoz: boolean;
+  aceiteDoRiscoNoQr?: AceiteDoRiscoNoQrNaTela;
+  /**
+   * O canal parceiro que espelha a Cloud API (recorte do #1130) é OPCIONAL DA
+   * INSTALAÇÃO e nasce desligado (decisão do dono, doc 54). `null` = a
+   * instalação não o liga, e a aba nem é montada — nem por `?aba=` na URL.
+   * O rótulo vem do servidor porque a tela não pode nomear provider.
+   */
+  graphParceiro?: { label: string } | null;
+  /**
+   * O robô de mensagens (#3486) é MÓDULO OPCIONAL da instalação (`canal_bot`,
+   * doc 216): desligado = `null`, e a aba nem é montada, nem por `?aba=`.
+   */
+  bot?: { label: string } | null;
+  /**
+   * O canal de SMS (#4415) é MÓDULO OPCIONAL da instalação (`canal_sms`, no
+   * molde do `canal_bot`): desligado = `false`, e a aba nem é montada, nem por
+   * `?aba=sms`.
+   */
+  sms?: boolean;
+  /**
+   * O chat no site (spec 36, F2) é MÓDULO OPCIONAL da instalação (`canal_webchat`): desligado =
+   * `null`, e a aba nem é montada, nem por `?aba=`. O rótulo vem do servidor pelo mesmo motivo.
+   */
+  chat?: { label: string } | null;
 }) {
   const t = useT();
   const router = useRouter();
   const params = useSearchParams();
   const abaParam = params.get("aba");
   const aba =
-    abaParam === "oficial"
+    abaParam === "sociais"
+      ? "sociais"
+      : abaParam === "oficial"
       ? "oficial"
       : abaParam === "parceiro"
         ? "parceiro"
-        : abaParam === "voz"
-          ? "voz"
-          : "numeros";
+        : abaParam === "telefonia"
+          ? "telefonia"
+          : abaParam === "voz"
+            ? "voz"
+            : abaParam === "sms" && sms
+              ? "sms"
+              : abaParam === "graph" && graphParceiro
+              ? "graph"
+              : abaParam === "bot" && bot
+                ? "bot"
+                : abaParam === "chat" && chat
+                  ? "chat"
+                  : "numeros";
   const sub = params.get("sub") === "templates" ? "templates" : "conexao";
 
   const irPara = (proximaAba: string, proximaSub?: string): void => {
@@ -67,7 +123,7 @@ export function ConexoesShell({
 
   return (
     <Tabs value={aba} onValueChange={(v) => irPara(v, sub)} className="flex flex-col gap-4">
-      <TabsList>
+      <TabsList className="h-auto max-w-full flex-wrap justify-start">
         {/* Rótulos pelo que o usuário RECONHECE, não pelo nome técnico do motor por
             trás: ele sabe se leu um QR ou se tem conta na Meta; a sigla do provedor
             não diz nada a quem instalou o sistema para vender.
@@ -85,16 +141,79 @@ export function ConexoesShell({
             porque no dia em que houver um segundo parceiro esta aba não muda.
             Aqui fica o CONCEITO; lá dentro o cartão diz de quem se trata. */}
         <TabsTrigger value="parceiro">{t("Provedor parceiro")}</TabsTrigger>
+        <TabsTrigger value="telefonia">{t("Telefone")}</TabsTrigger>
+        <TabsTrigger value="sociais">{t("Redes sociais")}</TabsTrigger>
+        {sms && <TabsTrigger value="sms">{t("SMS")}</TabsTrigger>}
         <TabsTrigger value="voz">{t("Chamada de voz")}</TabsTrigger>
+        {graphParceiro && <TabsTrigger value="graph">{graphParceiro.label}</TabsTrigger>}
+        {bot && <TabsTrigger value="bot">{bot.label}</TabsTrigger>}
+        {chat && <TabsTrigger value="chat">{chat.label}</TabsTrigger>}
       </TabsList>
 
+      {bot && (
+        <TabsContent value="bot" className="mt-0">
+          <CanalBotClient />
+        </TabsContent>
+      )}
+
+      {chat && (
+        <TabsContent value="chat" className="mt-0">
+          <CanalChatClient />
+        </TabsContent>
+      )}
+
       <TabsContent value="numeros" className="mt-0">
-        <ConnectionsClient wahaConfigured={wahaConfigured} />
+        {/* `?qr=<id>` abre o pareamento direto: é o destino da faixa de conexão
+            caída quando o estado é SCAN_QR_CODE — o clique que diz "Escanear o
+            QR" tem que mostrar o QR, não a lista. */}
+        <ConnectionsClient
+          wahaConfigured={wahaConfigured}
+          qrInicial={qrDaUrl(params.get("qr"))}
+          aoFecharQrInicial={() => irPara(aba, sub)}
+          aceiteDoRiscoNoQr={aceiteDoRiscoNoQr}
+        />
       </TabsContent>
 
-      <TabsContent value="voz" className="mt-0">
-        <CanalVozClient wacallsConfigured={wacallsConfigured} />
+      <TabsContent value="telefonia" className="mt-0">
+        <TelefoniaClient podeCriarAgente={podeCriarAgenteDeVoz} />
       </TabsContent>
+      <TabsContent value="sociais" className="mt-0"><RedesSociaisClient /></TabsContent>
+      {sms && (
+        <TabsContent value="sms" className="mt-0">
+          <CanalSmsClient />
+        </TabsContent>
+      )}
+
+      <TabsContent value="voz" className="mt-0">
+        <CanalVozClient
+          wacallsConfigured={wacallsConfigured}
+          aceiteDoRiscoNoQr={aceiteDoRiscoNoQr}
+        />
+      </TabsContent>
+
+      {graphParceiro && (
+        <TabsContent value="graph" className="mt-0">
+          {/* Sub-abas como nas demais: conectar e gerenciar modelos são tarefas
+              diferentes. O componente de modelos é o MESMO do outro parceiro,
+              apontado para a rota desta fonte. */}
+          <Tabs value={sub} onValueChange={(v) => irPara("graph", v)} className="flex flex-col gap-4">
+            <TabsList>
+              <TabsTrigger value="conexao">{t("Conexão")}</TabsTrigger>
+              <TabsTrigger value="templates">{t("Modelos")}</TabsTrigger>
+            </TabsList>
+            <TabsContent value="conexao" className="mt-0">
+              <CanalGraphParceiroClient />
+            </TabsContent>
+            <TabsContent value="templates" className="mt-0">
+              {/* Editar e apagar valem aqui como no outro parceiro: desde a
+                  #1734 o alvo resolve o id da variante (nome + idioma) antes de
+                  falar com a plataforma, então a tela apaga UMA tradução, não
+                  todas (#1728 era este o motivo de ficar desligado). */}
+              <TemplatesParceiroClient rota={rotaDeTemplates("graph")} />
+            </TabsContent>
+          </Tabs>
+        </TabsContent>
+      )}
 
       <TabsContent value="parceiro" className="mt-0">
         {/* Sub-abas como no canal oficial, e pelo mesmo motivo: conectar e

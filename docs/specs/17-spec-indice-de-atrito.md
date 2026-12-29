@@ -82,8 +82,16 @@ Regra 3.3 da doutrina: toda métrica de eficiência é publicada ao lado da cont
 | `won` / taxa de conversão | Turnos até desfecho · opt-outs · insistência média | ✅ derivável |
 | `conversations_handled` | Abandono · reabertura | ◐ definição |
 | `avg_first_response_seconds` | Repetição da mesma pergunta | ✗ instrumentação |
-| Automação (% sem humano) | Pedidos de humano · **taxa de contorno** | ✅ derivável |
+| Automação (% sem humano) | Pedidos de humano · **taxa de contorno** · **repetição depois da passagem** | ✅ derivável |
 | Custo por conversa | Tempo humano por desfecho | ◐ proxy |
+
+**A repetição depois da passagem** (migration 0294) é o laço de retorno da entrega de contexto na
+passagem para humano: das passagens em que o cliente VOLTOU a falar nas 24 h seguintes, em quantas
+ele teve de repetir o que já tinha dito (limiar 0,7, o mesmo do índice de repergunta). Se o
+briefing chega a quem assume, ela cai; se não chega, não muda. Numerador e denominador viajam
+separados (`repeticao_pos_passagem` / `passagens_medidas`) porque é a borda que transforma
+denominador zero em `—`, e não em `0%`. Para ver a régua em vigor sem confiar nesta linha:
+`grep -n "repeticao_pos_passagem" -B24 supabase/baseline.sql | head -40`.
 
 ---
 
@@ -94,6 +102,8 @@ Três réguas precisam ser fixadas antes da implementação. Nenhuma tem respost
 **5.1 O que é "primeira resposta útil".** Proposta: a primeira `outbound` do agente que **não** é apenas acusar recebimento. Operacionalização barata, sem modelo: a primeira `outbound` que ocorre **depois** de o agente ter chamado alguma ferramenta de leitura ou escrita no mesmo turno — ou seja, a primeira resposta que teve trabalho por trás. Descarta "Olá! Já vou verificar" sem precisar classificar texto.
 
 **5.2 A janela de abandono.** Depende do canal: em WhatsApp, 48h sem resposta significa outra coisa que em e-mail. Proposta: knob por canal, começando em 72h, e a decisão fica em `channel_knobs` — o que satisfaz o invariante 6 (configuração com superfície).
+
+Na consulta por período, a base é o número de conversas com pelo menos um envio no intervalo, mesmo que tenham recebido outro envio, resposta ou encerramento depois. Cada conversa entra uma vez. O abandono considera a última saída dentro do intervalo e, no instante da consulta, a conversa ainda sem resolução ou encerramento, sem resposta posterior e com silêncio acima da régua da organização.
 
 **5.3 O denominador.** A doutrina exige que seja o **desfecho por demanda**, e a demanda ainda não é entidade de primeira classe (cap. 5). `agent_cases` é o embrião mais próximo — tem `opened_at`, `closed_at`, `status` com desfecho e vínculo com conversa e lead.
 

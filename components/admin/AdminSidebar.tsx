@@ -1,61 +1,40 @@
 "use client";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import {
-  Gauge,
-  ChatsCircle,
-  Buildings,
-  ClipboardText,
-  Scales,
-  Warning,
-  ChartBar,
-  Users,
-  ShieldCheck,
-  CalendarBlank,
-  Palette,
-  ArrowRight,
-} from "@/lib/ui/icons";
-import type { Icon as PhosphorIcon } from "@phosphor-icons/react";
+import { ArrowRight } from "@/lib/ui/icons";
 import { cn } from "@/lib/utils";
 import { SimboloDoProduto } from "@/components/branding/MarcaDoProduto";
 import { marcaEhADoProduto } from "@/lib/branding";
 import { useMarcaDaInstalacao } from "@/lib/branding/contexto";
 import { useT } from "@/hooks/i18n/useT";
+import type { ModuloOpcional } from "@/lib/instalacao/modulos";
+import { destinosDoAdmin } from "@/lib/admin/navegacao";
 
-interface NavItem {
-  href: string;
-  label: string;
-  icon: PhosphorIcon;
-}
-
-const NAV_ITEMS: NavItem[] = [
-  { href: "/admin/dashboard", label: "Dashboard", icon: Gauge },
-  { href: "/admin/inbox", label: "Inbox", icon: ChatsCircle },
-  { href: "/admin/tenants", label: "Tenants", icon: Buildings },
-  { href: "/admin/audit", label: "Audit", icon: ClipboardText },
-  { href: "/admin/lgpd", label: "LGPD", icon: Scales },
-  { href: "/admin/incidents", label: "Incidents", icon: Warning },
-  { href: "/admin/usage", label: "Usage", icon: ChartBar },
-  { href: "/admin/users", label: "Users", icon: Users },
-  { href: "/admin/platform-admins", label: "Platform Admins", icon: ShieldCheck },
-  // A porta da tela de marca. Ela NÃO entra em `lib/navigation/registry.ts`:
-  // aquele registro descreve a navegação do tenant (`app/app/**`) e o teste de
-  // completude que o vigia varre só aquela raiz. O admin de plataforma tem
-  // navegação própria, e é esta lista.
-  { href: "/admin/marca", label: "Marca", icon: Palette },
-  // A porta da tela do app OAuth do Google — mesma razão da de cima: é
-  // configuração da INSTALAÇÃO, e /admin tem navegação própria.
-  { href: "/admin/google", label: "Google Agenda", icon: CalendarBlank },
-];
+/**
+ * Menu do administrador da instalação.
+ *
+ * A LISTA não mora mais aqui: saiu para `lib/admin/navegacao.ts` quando a busca
+ * (⌘K) do painel virou seu segundo consumidor. Duas cópias divergem no primeiro
+ * item novo que alguém esquece de duplicar — e a busca passaria a levar a telas
+ * que o menu não mostra.
+ *
+ * Ela continua fora de `lib/navigation/registry.ts` de propósito: aquele
+ * registro descreve a navegação do TENANT (`app/app/**`) e o teste de
+ * completude que o vigia varre só aquela raiz. O administrador de plataforma
+ * tem navegação própria. Quem vigia a completude DESTA lista é
+ * `tests/unit/admin-navegacao-completude.test.ts`.
+ */
 
 interface AdminSidebarProps {
   userEmail: string;
+  /** Módulos ligados na instalação: decidem as entradas com `modulo`. Padrão: nenhum. */
+  modulosLigados?: readonly ModuloOpcional[];
   /** "mobile" = conteúdo desta MESMA navegação dentro do drawer que `AdminShell`
    * abre abaixo de `lg` — mesmo padrão de `components/shell/Sidebar.tsx`. */
   variant?: "desktop" | "mobile";
 }
 
-export function AdminSidebar({ userEmail, variant = "desktop" }: AdminSidebarProps) {
+export function AdminSidebar({ userEmail, variant = "desktop", modulosLigados = [] }: AdminSidebarProps) {
   const t = useT();
   const isMobile = variant === "mobile";
   const pathname = usePathname();
@@ -65,6 +44,7 @@ export function AdminSidebar({ userEmail, variant = "desktop" }: AdminSidebarPro
   // injetar a marca do BANCO as duas divergem — o nome renderizado no SSR não
   // batia com o hidratado, que é hydration mismatch. Ver `lib/branding/contexto.tsx`.
   const marca = useMarcaDaInstalacao();
+  const destinos = destinosDoAdmin(modulosLigados);
 
   return (
     <aside
@@ -86,7 +66,7 @@ export function AdminSidebar({ userEmail, variant = "desktop" }: AdminSidebarPro
         </div>
       </div>
       <nav className="flex-1 space-y-1 overflow-y-auto p-2" aria-label={t("Navegação plataforma")}>
-        {NAV_ITEMS.map((item) => {
+        {destinos.map((item) => {
           const isActive =
             pathname === item.href || pathname.startsWith(item.href + "/");
           const Icon = item.icon;

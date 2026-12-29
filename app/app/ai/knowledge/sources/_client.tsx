@@ -3,7 +3,7 @@
 import { useT } from "@/hooks/i18n/useT";
 import { useCallback, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Plus } from "lucide-react";
+import { Plus, RefreshCw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { useRealtimeChannel } from "@/hooks/realtime/useRealtimeChannel";
@@ -13,7 +13,9 @@ import {
   useArquivarSource,
   useEstadoDaChave,
   useKnowledgeSources,
+  useReindexAll,
   useReindexSource,
+  useRestaurarSource,
   type SourceRow,
 } from "@/hooks/ai/useKnowledgeSources";
 import { KnowledgeSourceCard } from "@/components/ai/KnowledgeSourceCard";
@@ -22,12 +24,10 @@ import {
   ChaveDeConhecimento,
   type EstadoDaChave,
 } from "@/components/ai/ChaveDeConhecimento";
+import { StatusDaBase } from "@/components/ai/StatusDaBase";
+import type { AgenteQueUsa } from "@/lib/ai/knowledge/agentes-que-usam";
 
-export interface AgenteQueUsa {
-  id: string;
-  nome: string;
-  materiais: string[];
-}
+export type { AgenteQueUsa };
 
 interface Props {
   initialSources: SourceRow[];
@@ -43,7 +43,9 @@ export function AcervoClient({ initialSources, initialChave, agentes }: Props) {
   const { data: sources } = useKnowledgeSources({ initialData: initialSources });
   const { data: chave } = useEstadoDaChave(initialChave);
   const reindex = useReindexSource();
+  const reindexAll = useReindexAll();
   const arquivar = useArquivarSource();
+  const restaurar = useRestaurarSource();
 
   const recarregar = useCallback(() => {
     qc.invalidateQueries({ queryKey: sourcesQueryKey() });
@@ -58,6 +60,7 @@ export function AcervoClient({ initialSources, initialChave, agentes }: Props) {
     name: "acervo-de-conhecimento",
     postgresChanges: { event: "*", schema: "public", table: "ai_knowledge_sources" },
     onChange: recarregar,
+    queryKeys: [sourcesQueryKey(), chaveQueryKey()],
   });
 
   const lista = (sources ?? []).filter((s) => s.status !== "archived");
@@ -71,17 +74,34 @@ export function AcervoClient({ initialSources, initialChave, agentes }: Props) {
   return (
     <div className="space-y-5">
       <ChaveDeConhecimento estado={estado} onChaveCadastrada={recarregar} />
+      <StatusDaBase materiais={lista} podeIndexar={estado.pode_indexar} />
 
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-sm text-text-muted">
           {lista.length === 0
             ? t("Nenhum material ainda.")
             : `${lista.length} ${lista.length === 1 ? t("material") : t("materiais")} ${t("no acervo.")}`}
         </p>
-        <Button onClick={() => setNovoAberto(true)} data-testid="acervo-adicionar">
-          <Plus className="mr-2 h-4 w-4" aria-hidden />
-          {t("Adicionar material")}
-        </Button>
+        <div className="flex flex-wrap items-center gap-2">
+          {lista.length > 0 ? (
+            <Button
+              variant="outline"
+              onClick={() => reindexAll.mutate()}
+              disabled={reindexAll.isPending || !estado.pode_indexar}
+              data-testid="acervo-reindexar-tudo"
+            >
+              <RefreshCw
+                className={`mr-2 h-4 w-4 ${reindexAll.isPending ? "animate-spin" : ""}`}
+                aria-hidden
+              />
+              {reindexAll.isPending ? t("Preparando…") : t("Preparar tudo de novo")}
+            </Button>
+          ) : null}
+          <Button onClick={() => setNovoAberto(true)} data-testid="acervo-adicionar">
+            <Plus className="mr-2 h-4 w-4" aria-hidden />
+            {t("Adicionar material")}
+          </Button>
+        </div>
       </div>
 
       <NovoMaterialDialog
@@ -105,11 +125,15 @@ export function AcervoClient({ initialSources, initialChave, agentes }: Props) {
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
+          {/* Cada cartão LINKAR para a leitura do material: era o que faltava
+              para a equipe não precisar de um sistema externo para consultar o
+              que já está guardado aqui. */}
           {lista.map((s) => (
             <KnowledgeSourceCard
               key={s.id}
               source={s}
               usadoPor={usadoPor(s.id)}
+              href={`/app/ai/knowledge/sources/${s.id}`}
               isReindexing={reindex.isPending && reindex.variables === s.id}
               onReindex={() => reindex.mutate(s.id)}
               onArquivar={() => arquivar.mutate(s.id)}
@@ -132,8 +156,19 @@ export function AcervoClient({ initialSources, initialChave, agentes }: Props) {
           </p>
           <ul className="mt-3 space-y-1 text-sm">
             {arquivados.map((s) => (
-              <li key={s.id} className="text-text-muted">
-                {s.name}
+              <li key={s.id} className="flex items-center justify-between gap-3 text-text-muted">
+                <span className="truncate">{s.name}</span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => restaurar.mutate(s.id)}
+                  disabled={restaurar.isPending && restaurar.variables === s.id}
+                  data-testid="acervo-restaurar"
+                >
+                  {restaurar.isPending && restaurar.variables === s.id
+                    ? t("Tirando do arquivo…")
+                    : t("Tirar do arquivo")}
+                </Button>
               </li>
             ))}
           </ul>

@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as http from "node:http";
 import * as path from "node:path";
 
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./helpers/test";
 
 /**
  * VOLTAR DO CONSENTIMENTO NÃO DESLOGA — e o teste segue o DESFECHO, não o header.
@@ -71,7 +71,7 @@ async function entrar(page: Page, creds: Creds) {
   await page.goto("/login");
   await page.getByLabel(/e-?mail/i).fill(usuario.email);
   await page.getByLabel(/senha/i).fill(creds.password);
-  await page.getByRole("button", { name: /entrar/i }).click();
+  await page.getByRole("button", { name: "Entrar", exact: true }).click();
   await page.waitForURL(/\/app(\/|$)/, { timeout: 20_000 });
 }
 
@@ -136,7 +136,9 @@ test("voltar do consentimento não manda a pessoa para o /login", async ({ page,
     // E continua logada de verdade, não só na URL: a Agenda é rota protegida, e
     // renderizá-la já prova a sessão — mas asserto um elemento dela para o caso
     // de a página virar um shell vazio no futuro.
-    await expect(page.getByTestId("tela-agenda")).toBeVisible({ timeout: 20_000 });
+    // No `<main>`: a chegada aqui é redirecionamento, não `goto`, e escapa da
+    // espera da revelação — a cópia escondida do streaming (`S:N`) mora fora dele.
+    await expect(page.getByRole("main").getByTestId("tela-agenda")).toBeVisible({ timeout: 20_000 });
   } finally {
     await new Promise<void>((r) => servidor.close(() => r()));
   }

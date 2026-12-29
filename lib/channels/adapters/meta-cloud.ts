@@ -19,8 +19,13 @@
  *    da bolha de voz. E a Meta **não converte** — quem manda mp3 com `voice:true` erra;
  *    o outro canal converte por nós, este não.
  */
+import { fetchNoEnderecoConferido } from "@/lib/automation/outbound-fetch";
+import { assertDestinoResolvidoSeguro } from "@/lib/automation/outbound-ip";
+import { lerMidiaComTeto } from "@/lib/messaging/media/ler-midia-com-teto";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { metaContactsPayload } from "@/lib/channels/meta/contact-card";
+import { graphBaseUrl } from "@/lib/channels/meta/graph-base";
+import { metaCloudTemplateOps } from "@/lib/channels/meta/templates";
 import { resolveMetaCreds } from "../meta/credentials";
 import type {
   ChannelAdapter,
@@ -31,24 +36,28 @@ import type {
 } from "../types";
 
 /** Só dígitos. `+55 (31) 99896-6398` → `5531998966398`. */
-function toE164Digits(raw: string): string {
+export function toE164Digits(raw: string): string {
   return raw.replace(/\D/g, "");
 }
 
 /**
  * Credencial do ambiente — o caminho de instalação de número único.
  *
- * `isConfigured()` continua olhando só o env de propósito: ele responde "dá para
- * tentar?" de forma SÍNCRONA, e a resposta certa para uma instalação que gravou a
- * credencial na sessão vem do banco. Quem sabe disso é o `send`, que é async.
- * Devolver `false` aqui com sessão configurada faria o handler gravar `queued` sem
- * motivo — por isso o `send` resolve de novo, com a sessão, antes de desistir.
+ * O env continua sendo LIDO (`resolveMetaCreds`, que o `send` chama como
+ * fallback depois da sessão), mas ele já não é quem decide se o canal está
+ * configurado: essa pergunta não tem resposta síncrona honesta — ver
+ * `isConfigured`.
  */
 import { metaCredsFromEnv } from "../meta/credentials";
 export { metaCredsFromEnv as getMetaCreds };
 
-/** `kind: "contact"` → objeto `contacts` da Cloud API. */
-function contactPayload(env: OutboundEnvelope): Record<string, unknown> | null {
+/**
+ * `kind: "contact"` → objeto `contacts` da Cloud API.
+ *
+ * Exportada (e a de mídia também) porque o canal Datafy fala o MESMO dialeto:
+ * duas cópias garantiriam que a primeira correção de mídia faltasse num lado.
+ */
+export function contactPayload(env: OutboundEnvelope): Record<string, unknown> | null {
   if (env.kind !== "contact" || !env.contact) return null;
   return {
     type: "contacts",
@@ -56,8 +65,24 @@ function contactPayload(env: OutboundEnvelope): Record<string, unknown> | null {
   };
 }
 
+/**
+ * Texto puro → objeto `text` da Cloud API.
+ *
+ * A Cloud API só desenha a prévia de um link (miniatura, título e, para
+ * YouTube, o player no próprio WhatsApp) quando o envio pede `preview_url:
+ * true`; o padrão é `false`, e o link chega cru. A WAHA, que espelha o app,
+ * desenha a prévia sozinha — sem este campo o mesmo texto do agente parecia
+ * diferente conforme o canal. Só liga quando há URL http(s) no corpo: pedir
+ * prévia de texto sem link não muda nada para quem recebe.
+ */
+export function textPayload(env: OutboundEnvelope): Record<string, unknown> {
+  const body = env.body ?? "";
+  const temLink = /https?:\/\/\S/i.test(body);
+  return { type: "text", text: temLink ? { body, preview_url: true } : { body } };
+}
+
 /** `kind` do envelope → objeto de mídia da Cloud API. */
-function mediaPayload(env: OutboundEnvelope): Record<string, unknown> | null {
+export function mediaPayload(env: OutboundEnvelope): Record<string, unknown> | null {
   if (!env.media) return null;
   const link = env.media.url;
   const caption = env.media.caption ?? undefined;
@@ -83,6 +108,26 @@ function mediaPayload(env: OutboundEnvelope): Record<string, unknown> | null {
   }
 }
 
+/**
+ * Citação → objeto `context` da Cloud API (#4880).
+ *
+ * O valor que chega em `replyToExternalId` JÁ é o identificador deste canal: é
+ * o `wamid` que a Graph devolveu no envio e que o handler gravou na linha. Não
+ * há prefixo a montar nem formato a corrigir — `idCompletoDaMensagem` existe no
+ * outro canal porque lá o id é curto e precisa do destinatário para virar
+ * endereço; aqui, reformatar quebraria a citação.
+ *
+ * Devolve `null` quando o campo falta, é `null` ou chega em branco. O `send` é
+ * que decide não pôr a chave: `context: {}` não é "sem citação", é corpo
+ * inválido — a Meta recusa `context` sem `message_id` (#100).
+ */
+export function contextPayload(env: OutboundEnvelope): { message_id: string } | null {
+  // `trim` só para o caso de espaço sobrando virar citação de um id que não
+  // existe; um `wamid` não tem espaço dentro, então nada de real é tocado.
+  const citado = env.replyToExternalId?.trim();
+  return citado ? { message_id: citado } : null;
+}
+
 export const metaCloudAdapter: ChannelAdapter = {
   provider: "meta_cloud",
 
@@ -97,28 +142,28 @@ export const metaCloudAdapter: ChannelAdapter = {
   },
 
   /**
-   * DÍVIDA CONHECIDA, deixada de propósito — não é descuido.
+   * SEMPRE `true`, e isso não é preguiça: para este canal a pergunta não tem
+   * resposta síncrona honesta.
    *
-   * A credencial deste canal também pode viver na SESSÃO (a tela de "Conectar
-   * canal oficial" grava `meta_token_encrypted` desde a 0118), e `isConfigured`
-   * é síncrono: não consulta o banco. Numa instalação que conectou pela tela e
-   * não escreveu `.env`, isto devolve `false`, e o handler (`_handler.ts:370`)
-   * grava `queued` com `queued_reason: meta_not_configured` sem nunca chamar
-   * `send` — mensagem parada no inbox, sem erro, com o canal conectado.
+   * A credencial vive na SESSÃO (a tela de "Conectar canal oficial" grava
+   * `meta_token_encrypted` desde a 0118), e `isConfigured` é síncrono — não
+   * consulta o banco. Olhar só o env respondia "não configurado" para toda
+   * instalação que conectou pela tela: o handler gravava `queued` com
+   * `queued_reason: meta_not_configured` sem NUNCA chamar `send`, e a mensagem
+   * ficava parada no inbox, sem erro, com o canal conectado e funcionando
+   * (issue #674). O canal intermediado pagou o mesmo defeito antes e resolveu
+   * assim — ver `adapters/zernio.ts`, que adotou este contrato primeiro.
    *
-   * O canal intermediado JÁ passou por isso e resolveu devolvendo `true` e
-   * fazendo o `send` lançar (ver `adapters/zernio.ts`). O mesmo conserto cabe
-   * aqui, mas ele muda um contrato com dois testes explícitos
-   * (`tests/unit/channel-adapter-meta.test.ts`) cuja justificativa escrita é
-   * "mesmo contrato do outro canal" — justificativa que o fork já não sustenta.
-   *
-   * Trocar contrato testado exige uma mudança própria, com os testes revistos de
-   * propósito e não de passagem. Fica registrado aqui para quem for fazê-la.
+   * O custo de responder `true` é que `send` precisa ser quem desiste — e ele
+   * LANÇA `meta_not_configured` em vez de devolver `{externalId: null}`, para o
+   * handler gravar `queued` com o motivo em vez de um `sent` sem id, que diria
+   * "enviado" para algo que nunca saiu. O fallback de ambiente para instalações
+   * legadas segue vivo DENTRO do `send` (`resolveMetaCreds`): sessão primeiro,
+   * env depois.
    */
   isConfigured(): boolean {
-    // Síncrono por contrato. Com credencial na sessão, quem confirma é o `send`
-    // (async) — ver o comentário acima.
-    return metaCredsFromEnv() !== null;
+    // Quem decide é `send()`, que pode consultar o banco. Ver o comentário.
+    return true;
   },
 
   /**
@@ -148,10 +193,9 @@ export const metaCloudAdapter: ChannelAdapter = {
     });
     if (!creds) return { reachable: false, status: null, detail: "sem_credencial_para_a_sessao" };
 
-    const version = process.env.META_GRAPH_VERSION ?? "v22.0";
     try {
       const res = await fetch(
-        `https://graph.facebook.com/${version}/${input.sessionRef}?fields=display_phone_number,quality_rating`,
+        `${graphBaseUrl()}/${input.sessionRef}?fields=display_phone_number,quality_rating`,
         {
           headers: { Authorization: `Bearer ${creds.token}` },
           // Teto de espera: um endpoint que pendura a conexão penduraria o cron
@@ -205,7 +249,7 @@ export const metaCloudAdapter: ChannelAdapter = {
 
     const headers = { Authorization: `Bearer ${creds.token}` };
     const lookup = await fetch(
-      `https://graph.facebook.com/${creds.graphVersion}/${encodeURIComponent(mediaId)}`,
+      `${graphBaseUrl()}/${encodeURIComponent(mediaId)}`,
       { headers, signal: AbortSignal.timeout(15_000) },
     );
     const metadata = (await lookup.json().catch(() => ({}))) as {
@@ -236,31 +280,115 @@ export const metaCloudAdapter: ChannelAdapter = {
     // Se algum dia a lista precisar crescer de novo, cresça por SUFIXO de
     // domínio da Meta — nunca para host arbitrário, e nunca sem `https:`.
     const HOSTS_DE_MIDIA_DA_META = [".fbsbx.com", ".fbcdn.net"] as const;
-    const mediaUrl = new URL(metadata.url);
-    const hostPermitido = HOSTS_DE_MIDIA_DA_META.some(
-      (sufixo) => mediaUrl.hostname === sufixo.slice(1) || mediaUrl.hostname.endsWith(sufixo),
-    );
-    if (mediaUrl.protocol !== "https:" || !hostPermitido) {
-      throw new Error(
-        `meta_media_lookup_failed: host de mídia inesperado (${mediaUrl.protocol}//${mediaUrl.hostname}).`,
+    const signal = AbortSignal.timeout(30_000);
+    // Cada salto passa pela mesma allowlist e conecta no endereço conferido. A
+    // chave só acompanha a origem que a Graph anunciou.
+    const buscarMidia = async (alvo: URL, comChave: boolean): Promise<Response> => {
+      const hostPermitido = HOSTS_DE_MIDIA_DA_META.some(
+        (sufixo) => alvo.hostname === sufixo.slice(1) || alvo.hostname.endsWith(sufixo),
       );
+      if (alvo.protocol !== "https:" || !hostPermitido) {
+        throw new Error(
+          `meta_media_lookup_failed: host de mídia inesperado (${alvo.protocol}//${alvo.hostname}).`,
+        );
+      }
+      const enderecos = await assertDestinoResolvidoSeguro(alvo.hostname);
+      return fetchNoEnderecoConferido(alvo, { ...(comChave ? { headers } : {}), signal }, enderecos);
+    };
+    const mediaUrl = new URL(metadata.url);
+    let atual = mediaUrl;
+    let download = await buscarMidia(atual, true);
+    for (let salto = 0; salto < 3; salto += 1) {
+      const desvio = download.status >= 300 && download.status < 400 ? download.headers.get("location") : null;
+      if (!desvio) break;
+      await download.body?.cancel().catch(() => undefined);
+      atual = new URL(desvio, atual);
+      download = await buscarMidia(atual, atual.origin === mediaUrl.origin);
     }
-
-    const download = await fetch(mediaUrl.toString(), {
-      headers,
-      signal: AbortSignal.timeout(30_000),
-    });
     if (!download.ok) {
+      await download.body?.cancel().catch(() => undefined);
       throw new Error(`meta_media_download_failed: ${download.status} ${download.statusText}`.trim());
     }
 
-    const buffer = Buffer.from(await download.arrayBuffer());
+    const buffer = await lerMidiaComTeto(download);
     const mime =
       download.headers.get("content-type")?.split(";")[0]?.trim() ||
       metadata.mime_type ||
       input.hintMime ||
       "application/octet-stream";
     return { buffer, mime };
+  },
+
+  /**
+   * "digitando…" no aparelho do cliente, antes da 1ª bolha do turno da IA.
+   *
+   * Aqui o indicador não é da conversa, é da MENSAGEM que se está respondendo:
+   * a Graph pede o `message_id` recebido e, no mesmo pedido, marca essa
+   * mensagem como lida. Não existe "digitando" sem o "lido" — é um corpo só,
+   * `status: "read"` com `typing_indicator`. O indicador some quando a resposta
+   * sai ou em 25 s, o que vier antes.
+   *
+   * Sem mensagem do cliente para responder, ou sem credencial para a sessão, é
+   * NOOP, não erro — o mesmo critério do outro canal com o transporte ausente:
+   * o produto não para por causa de um indicador decorativo. Recusa da Graph
+   * LANÇA, como manda o contrato: quem decide engolir é quem chama.
+   */
+  async signalTyping(
+    input: ChannelTenantScope & { sessionRef: string; recipient: string; inboundExternalId: string | null },
+  ): Promise<void> {
+    if (!input.inboundExternalId) return;
+    const creds = await resolveMetaCreds(createAdminClient(), {
+      organizationId: input.organizationId,
+      phoneNumberId: input.sessionRef,
+    });
+    if (!creds) return;
+
+    const res = await fetch(`${graphBaseUrl()}/${creds.phoneNumberId}/messages`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${creds.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        status: "read",
+        message_id: input.inboundExternalId,
+        typing_indicator: { type: "text" },
+      }),
+      // Teto curto de propósito: no início do turno ninguém espera esta chamada
+      // (`acenderDigitando`), mas antes da 1ª bolha `esperarComoHumano` a aguarda
+      // — uma Graph pendurada seguraria a mensagem, que é o produto, por causa
+      // do indicador, que é decoração.
+      signal: AbortSignal.timeout(5_000),
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      error?: { code?: number; message?: string };
+    };
+    if (!res.ok || body.error) {
+      throw new Error(`meta_${body.error?.code ?? res.status}: ${body.error?.message ?? `http_${res.status}`}`);
+    }
+  },
+
+  async sendReaction(input: ChannelTenantScope & { sessionRef: string; recipient: string | null; externalId: string; emoji: string }): Promise<{ externalId: string | null }> {
+    if (!input.recipient) throw new Error("recipient_unavailable");
+    const creds = await resolveMetaCreds(createAdminClient(), { organizationId: input.organizationId, phoneNumberId: input.sessionRef });
+    if (!creds) throw new Error("meta_not_configured");
+    const res = await fetch(`${graphBaseUrl()}/${creds.phoneNumberId}/messages`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${creds.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        recipient_type: "individual",
+        to: input.recipient,
+        type: "reaction",
+        reaction: { message_id: input.externalId, emoji: input.emoji },
+        // Conta de mensagens da sessão quando gravada (#7110); ausente preserva o envio legado.
+        ...(creds.messagingAccountId ? { messaging_account_id: creds.messagingAccountId } : {}),
+      }),
+    });
+    const body = (await res.json().catch(() => ({}))) as { messages?: { id?: string }[]; error?: { code?: number; message?: string } };
+    if (!res.ok || body.error) throw new Error(`meta_${body.error?.code ?? res.status}: ${body.error?.message ?? `http_${res.status}`}`);
+    return { externalId: body.messages?.[0]?.id ?? null };
   },
 
   async send(envelope: OutboundEnvelope): Promise<{ externalId: string | null }> {
@@ -270,18 +398,29 @@ export const metaCloudAdapter: ChannelAdapter = {
       organizationId: envelope.organizationId,
       phoneNumberId: envelope.sessionRef,
     });
-    // Mesmo contrato do outro canal: sem credencial é NOOP, não exceção. A UI mostra
-    // o banner de "canal não conectado"; transformar em erro mudaria comportamento.
-    if (!creds) return { externalId: null };
+    // LANÇA, não devolve null: com `isConfigured` sempre true, quem desiste é
+    // este ponto — e `{externalId: null}` faria o handler gravar `sent` sem id,
+    // dizendo "enviado" para algo que nunca saiu. O handler traduz o prefixo
+    // `meta_not_configured` para `queued` com o motivo: credencial ausente é
+    // canal ainda não conectado, não falha desta mensagem.
+    if (!creds) {
+      throw new Error(
+        "meta_not_configured: nenhuma credencial para esta sessão (nem na sessão, nem no ambiente).",
+      );
+    }
 
     const corpo =
       contactPayload(envelope) ??
       mediaPayload(envelope) ??
-      { type: "text", text: { body: envelope.body ?? "" } };
+      textPayload(envelope);
 
+    // Depois do `beforeSend` e antes do fetch: `beforeSend` é o último ponto que
+    // pode RECUSAR o envio, e resolver a citação para uma mensagem que não sai
+    // seria trabalho à toa. Uma leitura só, não uma por ramo de conteúdo.
     await envelope.beforeSend?.();
+    const contexto = contextPayload(envelope);
     const res = await fetch(
-      `https://graph.facebook.com/${creds.graphVersion}/${creds.phoneNumberId}/messages`,
+      `${graphBaseUrl()}/${creds.phoneNumberId}/messages`,
       {
         method: "POST",
         headers: {
@@ -293,6 +432,15 @@ export const metaCloudAdapter: ChannelAdapter = {
           recipient_type: "individual",
           to: envelope.to,
           ...corpo,
+          // Conta de mensagens da sessão quando gravada (#7110): sem o campo, token
+          // que alcança várias contas pode ser recusado (meta_10) ou cobrado na errada.
+          ...(creds.messagingAccountId ? { messaging_account_id: creds.messagingAccountId } : {}),
+          // Citação (#4880): `context` mora no nível de `messaging_product`/`to`,
+          // irmão de `type` — dentro de `text`/`image` a Meta ignora e o cliente
+          // recebe a mensagem solta, que é o defeito que a issue relata. Sem
+          // citação a chave não existe; nem vazia, porque `context: {}` é corpo
+          // inválido para a Graph.
+          ...(contexto ? { context: contexto } : {}),
         }),
       },
     );
@@ -311,4 +459,14 @@ export const metaCloudAdapter: ChannelAdapter = {
 
     return { externalId: body.messages?.[0]?.id ?? null };
   },
+
+  /**
+   * Gestão das definições aprovadas PELA TELA (#3635).
+   *
+   * Mora no adapter, e não na rota, pelo mesmo motivo de `sendTemplate`: a rota
+   * de modelos do canal oficial não sabe com quem fala — pede o que o canal
+   * oferece. O binding (`lib/channels/meta/templates.ts`) resolve a credencial
+   * da SESSÃO e a WABA dela; aqui é só a ligação com o seam.
+   */
+  templates: metaCloudTemplateOps,
 };

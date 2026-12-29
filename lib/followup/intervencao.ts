@@ -32,6 +32,7 @@
  */
 import type { SupabaseClient } from "@supabase/supabase-js";
 
+import type { Actor } from "@/lib/api/handlers/types";
 import { emitLeadActivity } from "@/lib/leads/activity-emitter";
 import { registraFalhaDeAtividade } from "@/lib/leads/activity-write-failure";
 import type { ActivityType } from "@/lib/leads/activity-vocabulary";
@@ -39,7 +40,9 @@ import { logger } from "@/lib/logger";
 
 import { resolveAlvoDoRetorno } from "./retorno-crm";
 import { flowGraphSchema, type FlowEdge, type FlowNode } from "./graph-schema";
+import { carregaEtapasCitadas, nomesDasEtapas } from "./etapas-citadas";
 import { rotuloDaAresta } from "./eventos-legiveis";
+import type { NomesDeValor } from "./vocabulario";
 
 /** Estados em que o enrollment tem relógio: são os únicos que o motor reclama. */
 export const STATUS_COM_RELOGIO = ["active", "waiting_reply"] as const;
@@ -133,12 +136,14 @@ export function escolheSaida(
   edgeIdPedido?: string | null,
   /** O nó de origem — no grafo v2 é ele que conhece o NOME de cada ramo. */
   origem?: FlowNode,
+  /** Nome das etapas que as regras do nó citam por id. */
+  nomes: NomesDeValor = {},
 ): EscolhaDeSaida {
   const candidatas = edges.filter((e) => e.source === from).slice().sort((a, b) => b.priority - a.priority);
   const opcoes: SaidaDoNo[] = candidatas.map((e) => ({
     edge_id: e.id,
     target_id: e.target,
-    quando: rotuloDaAresta(e, origem),
+    quando: rotuloDaAresta(e, origem, nomes),
   }));
 
   if (candidatas.length === 0) return { ok: false, codigo: "sem_caminho", opcoes };
@@ -185,9 +190,28 @@ export interface DepsDaIntervencao {
    */
   admin: SupabaseClient;
   orgId: string;
-  userId: string;
+  /**
+   * Id da PESSOA da sessão — `null` quando quem age é um token de integração
+   * (não existe pessoa; `actorParaAtividade` grava a timeline como sistema).
+   */
+  userId: string | null;
+  /** Id do token, quando quem age é uma integração. Vai no evento e no audit. */
+  apiTokenId?: string | null;
+  /**
+   * O ator AUTENTICADO, quando não é pessoa (#5160). Um token com
+   * `actor:ai_agent` é a IA, não uma integração: reconstruí-lo como
+   * `api_token` faria a timeline dizer "Integração · <token>" para a IA.
+   */
+  actor?: Actor;
   requestId: string;
   agora?: Date;
+}
+
+export function atorDaIntervencao(deps: DepsDaIntervencao): Actor {
+  if (deps.userId) return { type: "user", id: deps.userId };
+  if (deps.actor && deps.actor.type !== "user") return deps.actor;
+  // Token de integração: a timeline grava como sistema; o audit leva o id do token.
+  return { type: "api_token", id: deps.apiTokenId ?? "desconhecido" };
 }
 
 export interface EnrollmentParaIntervir {
@@ -328,7 +352,12 @@ async function registraEvento(
     enrollment_id: alvo.id,
     node_id: alvo.current_node_id,
     event_type: eventType,
-    payload: { ...payload, actor_user_id: deps.userId },
+    payload: {
+      ...payload,
+      actor_user_id: deps.userId,
+      // Id de token nunca viaja em campo `*_user_id` — e continua visível.
+      ...(deps.apiTokenId ? { actor_api_token_id: deps.apiTokenId } : {}),
+    },
   });
   if (error) {
     logger.error("[followup.intervencao] evento não gravado", {
@@ -380,7 +409,7 @@ async function registraNaTimeline(
       type: tipo,
       sourceModule: "followup",
       sourceId: alvo.id,
-      actor: { type: "user", id: deps.userId },
+      actor: atorDaIntervencao(deps),
       reason,
       payload,
     });
@@ -586,11 +615,19 @@ export async function pulaPassoDoEnrollment(
     };
   }
 
+  const origem = grafo.data.nodes.find((n) => n.id === alvo.current_node_id);
+  // Os nomes só descrevem as opções: falhar a leitura não pode impedir o pulo —
+  // a frase cai em "(não encontrada)" em vez de mostrar o id.
+  const citadas = await carregaEtapasCitadas(deps.supabase, deps.orgId, origem ? [origem] : []);
+  if (!citadas.ok) {
+    logger.warn("[followup.intervencao] nomes das etapas indisponíveis", { enrollment_id: alvo.id, erro: citadas.mensagem });
+  }
   const escolha = escolheSaida(
     grafo.data.edges,
     alvo.current_node_id,
     edgeId,
-    grafo.data.nodes.find((n) => n.id === alvo.current_node_id),
+    origem,
+    citadas.ok ? nomesDasEtapas(citadas.etapas) : {},
   );
   if (!escolha.ok) {
     const mensagem =

@@ -6,12 +6,14 @@ import { createClient } from "@/lib/supabase/server";
 import { googleRpc } from "@/lib/agenda/google/sync-store";
 import { ok, fail } from "@/lib/api/wrappers";
 import { logger } from "@/lib/logger";
+import { motivoDoMeet, semSegredos } from "@/lib/agenda/motivo-do-meet";
+import { traduzir } from "@/lib/i18n/dicionario";
 import { audit } from "@/lib/audit";
 
 export async function meetingAction(
   req: Request,
   context: { params: Promise<{ id: string }> },
-  action: "retry" | "deliver",
+  action: "retry" | "deliver" | "resend",
 ) {
   const denied = await requireSupportWrite();
   if (denied) return denied;
@@ -30,7 +32,10 @@ export async function meetingAction(
   if (
     !z.uuid().safeParse(id).success ||
     !parsed.success ||
-    (action === "deliver" && !parsed.data.conversation_id)
+    // `resend` exige a conversa igual ao `deliver`: a entrega tem destino, e
+    // quem reenvia escolhe para onde. Só o `retry` (refazer o link no Google)
+    // não tem conversa nenhuma envolvida.
+    (action !== "retry" && !parsed.data.conversation_id)
   )
     return fail(
       "validation_failed",
@@ -39,7 +44,27 @@ export async function meetingAction(
       { requestId },
     );
   try {
-    const changed = await googleRpc(await createClient(), "fn_meet_action", {
+    const db = await createClient();
+    // Refazer o link é conversa com o GOOGLE. O compromisso do Teams também guarda
+    // `failed` nas colunas do link, mas nada trata `pending` nele: aceitar o retry
+    // ali deixaria o compromisso "criando link" para sempre, sem aviso.
+    if (action === "retry") {
+      const { data: alvo, error: erroDoAlvo } = await db
+        .from("calendar_appointments")
+        .select("location_kind")
+        .eq("organization_id", auth.org.orgId)
+        .eq("id", id)
+        .maybeSingle();
+      if (erroDoAlvo) throw erroDoAlvo;
+      if (alvo && alvo.location_kind !== "google_meet")
+        return fail(
+          "state_conflict",
+          traduzir("Só o link do Google Meet pode ser criado de novo.", auth.user.idioma),
+          409,
+          { requestId },
+        );
+    }
+    const changed = await googleRpc(db, "fn_meet_action", {
       p_org: auth.org.orgId,
       p_id: id,
       p_revision: parsed.data.revision,
@@ -59,10 +84,33 @@ export async function meetingAction(
       });
     return ok({ pending: true, changed: Boolean(changed) }, { requestId });
   } catch (error) {
-    const code = error && typeof error === "object" && "code" in error ? error.code : null;
-    if (code === "40001") return fail("conflict", "O compromisso ou atendimento mudou. Atualize e tente novamente.", 409, { requestId });
-    if (code === "42501") return fail("forbidden", "Esta ação exige o responsável pelo compromisso e uma conversa disponível.", 403, { requestId });
-    logger.error("agenda.meet_action_failed", { requestId, action, code: "internal_error" });
-    return fail("internal_error", "Não foi possível registrar a ação. Atualize e tente novamente em instantes.", 500, { requestId });
+    // O MOTIVO REAL, derivado do que a função escolheu DIZER.
+    //
+    // A versão anterior reconhecia três SQLSTATE e mandava o resto para 500 —
+    // e 500 é status de "tente de novo", então o cliente HTTP repetia. Medido
+    // numa instalação real em 2026-09-12: "Enviar link ao cliente" ficava 20
+    // segundos parado e terminava em "Erro inesperado. Tente novamente.". Os
+    // 20 segundos eram as três tentativas de um pedido que o banco já tinha
+    // recusado, com nome próprio (`meet_conversation_stale`), no primeiro
+    // milissegundo.
+    const motivo = motivoDoMeet(error);
+    // ⛔ A MENSAGEM CRUA NUNCA ENTRA NO REGISTRO — ela pode carregar o LINK da
+    // reunião. Mas apagá-la inteira também custou caro: um erro real chegou
+    // aqui sem nome e sem SQLSTATE, e o registro guardou apenas
+    // `code: "internal_error"`. `semSegredos` tira os endereços, que é onde o
+    // segredo mora, e deixa a frase, que é onde mora o diagnóstico.
+    logger.error("agenda.meet_action_failed", {
+      requestId,
+      action,
+      code: motivo.codigo,
+      sqlstate:
+        error && typeof error === "object" && "code" in error && error.code !== undefined
+          ? String(error.code)
+          : null,
+      mensagem: semSegredos(error instanceof Error ? error.message : null),
+    });
+    return fail(motivo.codigo, traduzir(motivo.texto, auth.user.idioma), motivo.status, {
+      requestId,
+    });
   }
 }

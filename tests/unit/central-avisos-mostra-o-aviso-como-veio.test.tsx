@@ -37,14 +37,15 @@ vi.mock("@/hooks/ai/useAgentInbox", () => ({
   useAgentInbox: vi.fn(),
   useUpdateInboxItem: vi.fn(),
   useResolveAllInboxItems: vi.fn(),
+  useDispararAcoesParadas: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
 }));
 /** Todo texto que passar pelo tradutor sai marcado. O que não passar, sai cru. */
 vi.mock("@/hooks/i18n/useT", () => ({ useT: () => (texto: string) => `ES:${texto}` }));
 vi.mock("@/hooks/i18n/useLocaleDeData", () => ({ useLocaleDeData: () => undefined }));
 
 /** Título e corpo como o runtime os grava: frase inteira, com dado de gente dentro. */
-const TITULO = "Fernando Rocha pediu para falar com uma pessoa";
-const CORPO = "Motivo: pergunta sobre contrato. Cliente: Fernando Rocha (+55 11 99999-0000).";
+const TITULO = "Fulano de Tal pediu para falar com uma pessoa";
+const CORPO = "Motivo: pergunta sobre contrato. Cliente: Fulano de Tal (+55 11 99999-0000).";
 
 const aviso: AgentInboxItem = {
   id: "aviso-1",
@@ -65,6 +66,9 @@ function lista(itens: AgentInboxItem[] = [aviso], extra: Record<string, unknown>
   vi.mocked(useAgentInbox).mockReturnValue({
     data: { items: itens, open_count: itens.length },
     isLoading: false,
+    // Estes casos renderizam como quem ALCANÇA a Central (é o `podeConsultar`
+    // que habilita a lista e o estado vazio legítimo, #3147).
+    podeConsultar: true,
     ...extra,
   } as unknown as ReturnType<typeof useAgentInbox>);
 }
@@ -107,6 +111,31 @@ describe("Central de avisos: o dado sai como veio", () => {
     ).toBeVisible();
     expect(screen.getByRole("link", { name: "ES:Abrir conversa" })).toBeVisible();
     expect(screen.getByRole("button", { name: "ES:Marcar resolvido" })).toBeVisible();
+  });
+});
+
+describe("Central de avisos: os mais antigos", () => {
+  const botao = () => screen.queryByRole("button", { name: "ES:Buscar avisos mais antigos" });
+
+  it("há mais por examinar: a tela não afirma que não há aviso, e o botão amplia a busca", () => {
+    lista([], { data: { items: [], open_count: 0, open_count_parcial: true, mais_antigos: true } });
+    render(<AgentInboxList canResolve />);
+
+    expect(screen.queryByText("ES:Nenhum aviso em aberto")).toBeNull();
+    expect(screen.getByRole("tab", { name: /\(0\+\)/ })).toBeVisible();
+    fireEvent.click(botao()!);
+    expect(useAgentInbox).toHaveBeenLastCalledWith("open", 2);
+    fireEvent.click(botao()!);
+    fireEvent.click(botao()!);
+    expect(useAgentInbox).toHaveBeenLastCalledWith("open", 8);
+    expect(botao(), "a rota recusa alcance maior que 8").toBeNull();
+  });
+
+  it("tudo examinado: não há botão", () => {
+    lista([]);
+    render(<AgentInboxList canResolve />);
+    expect(screen.getByText("ES:Nenhum aviso em aberto")).toBeVisible();
+    expect(botao()).toBeNull();
   });
 });
 

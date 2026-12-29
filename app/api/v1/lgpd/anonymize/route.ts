@@ -6,12 +6,19 @@ import { requireSupportWrite } from "@/lib/impersonate/support";
  * tenant or platform_admin can execute.
  *
  * Cascade (best-effort sequential — no client-side transaction):
- *   1. contacts: nullify PII, set is_anonymized + anonymized_at, rewrite display_name
- *      — roda UMA vez (repeti-la apagaria a data real do exercício do direito)
+ *   1. contacts + as 11 tabelas ligadas a ele: `fn_lgpd_anonymize_contact`,
+ *      que desde a migration 0414 CHAMA `fn_lgpd_cascade_redact_contact` — a
+ *      MESMA função do pedido formal (issue #1504). O portão é quem decide
+ *      QUEM anonimiza (papel, suporte, MFA, mutex); a redação é da função
+ *      única, e roda UMA vez (repeti-la apagaria a data real do exercício do
+ *      direito — daí o `already_anonymized` da retomada)
  *   2. crm_leads + 3. crm_lead_activities: `lib/lgpd/cascata.ts`, idempotentes,
  *      e a MESMA função que o cron `data-retention` usa para completar sozinho
- *      o que ficou pela metade
- *   4. Storage media deletion deferred to EPIC-08 worker
+ *      o que ficou pela metade (numa retomada a cascata já devolveu cedo e é
+ *      ela quem fecha o resíduo)
+ *   4. mensagens, conversa, resumo do agente (`lead_checkpoints`) e a mídia
+ *      (para `storage_redaction_queue`): gatilho `trg_redigir_conversas_ao_anonimizar`
+ *      na virada de `is_anonymized`, dentro da transação do passo 1 (migration 0391)
  *
  * Três desfechos em `action`, e não dois: `anonymized` (primeira execução),
  * `resumed` (já constava anonimizado E havia resíduo, redigido agora) e
@@ -32,6 +39,7 @@ import {
 import { ok, fail } from "@/lib/api/wrappers";
 import { requireRole } from "@/lib/auth/require-role";
 import { lgpdAnonymizeSchema, validateRequest } from "@/lib/schemas";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 
 export const dynamic = "force-dynamic";
@@ -64,11 +72,18 @@ export async function POST(req: NextRequest): Promise<Response> {
   }
 
   // Fetch contact (RLS scoped).
-  const { data: existing, error: selErr } = await supabase
-    .from("contacts")
-    .select("id, organization_id, is_anonymized, anonymized_at")
-    .eq("id", input.contact_id)
-    .maybeSingle();
+  const ler = (db: Pick<typeof supabase, "from">) =>
+    db
+      .from("contacts")
+      .select("id, organization_id, is_anonymized, anonymized_at, is_personal")
+      .eq("id", input.contact_id)
+      .maybeSingle();
+  const daSessao = await ler(supabase);
+  // O direito do titular alcança também a ficha pessoal de outra pessoa, que a sessão não lê.
+  // Só o papel abaixo a anonimiza; para os demais ela responde como inexistente.
+  const foraDaVista = !daSessao.error && !daSessao.data;
+  const { data, error: selErr } = foraDaVista ? await ler(createAdminClient()) : daSessao;
+  const existing = foraDaVista && !data?.is_personal ? null : data;
   if (selErr) {
     return fail("internal_error", selErr.message, 500, { requestId });
   }
@@ -88,8 +103,11 @@ export async function POST(req: NextRequest): Promise<Response> {
     resource: "contact",
     allowPlatformAdmin: true,
     organizationId: existing.organization_id,
+    permiteOrgSuspensa: true,
   });
-  if (!authz.ok) return authz.response;
+  if (!authz.ok) {
+    return foraDaVista ? fail("not_found", "Contato não encontrado.", 404, { requestId }) : authz.response;
+  }
 
   // ─── RETOMADA, NÃO PORTA FECHADA ───────────────────────────────────────
   //
@@ -129,7 +147,12 @@ export async function POST(req: NextRequest): Promise<Response> {
   // Estavam escritos aqui dentro, e a regra do corte do título passou a ter
   // duas bocas quando o cron ganhou a varredura. Uma correção que entrasse numa
   // e não na outra produziria títulos redigidos de dois jeitos no mesmo banco.
-  const redacao = await completarRedacaoDoContato(supabase as unknown as ClienteDaCascata, {
+  //
+  // Pelo cliente do SERVIDOR, também como o cron: a redação alcança texto que
+  // outras pessoas escreveram, e pela sessão só o autor muda o próprio texto.
+  // O papel já foi conferido acima, na org da ficha, e a função filtra
+  // `organization_id` em toda consulta.
+  const redacao = await completarRedacaoDoContato(createAdminClient() as unknown as ClienteDaCascata, {
     id: existing.id,
     organizationId: existing.organization_id,
   });

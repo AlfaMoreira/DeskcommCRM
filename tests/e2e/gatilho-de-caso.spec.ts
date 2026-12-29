@@ -28,7 +28,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./helpers/test";
 
 import { afirmarAdminDeTenantPuro } from "./utils/precondicao";
 import { generateTotp, msUntilNextTotpWindow } from "./utils/totp";
@@ -97,7 +97,7 @@ async function loginComTotp(page: Page, email: string, secret: string): Promise<
   await expect(page.locator("#email")).toBeVisible({ timeout: ESPERA });
   await page.locator("#email").fill(email);
   await page.locator("#password").fill(creds.password);
-  await page.getByRole("button", { name: /entrar/i }).click();
+  await page.getByRole("button", { name: "Entrar", exact: true }).click();
   await page.waitForURL(/\/login\/mfa/, { timeout: ESPERA });
 
   for (let tentativa = 0; tentativa < 3; tentativa++) {
@@ -300,6 +300,9 @@ test.describe("gatilho de caso aberto", () => {
       // dezenas de follow-ups ela sai da primeira página. Medido: a asserção sem
       // busca reprovou com 0 linhas num banco com 52 enrollments, sendo que a
       // API devolvia a linha corretamente. É também o que o operador faria.
+      // A fila abre em "Em andamento"; o cancelado só aparece com todos os status.
+      await page.getByLabel("Filtrar por status").click();
+      await page.getByRole("option", { name: "Todos os status", exact: true }).click();
       await page.getByLabel("Buscar contato").fill(cenario.contactName);
       const linhaCancelada = page.getByTestId("queue-row").filter({ hasText: cenario.contactName });
       await expect(linhaCancelada).toHaveCount(1, { timeout: ESPERA });

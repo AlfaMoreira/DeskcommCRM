@@ -1,5 +1,7 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
+import type * as NextServer from "next/server";
+import type * as EntradaAceita from "@/lib/channels/entrada-aceita";
 
 /**
  * O CONTRATO do webhook do canal intermediado — e por que o defeito aqui era
@@ -30,7 +32,19 @@ const SECRET = "segredo-longo-o-suficiente";
 const arquivoFechado: { status: string; erro?: string | null; validSignature: boolean | null }[] = [];
 const ingeridos: unknown[] = [];
 
-vi.mock("@/lib/supabase/admin", () => ({ createAdminClient: () => ({}) }));
+// O cliente dublado responde à busca da guarda de conta
+// (`inboundPayloadBelongsToSession`): desde 23/09 o WhatsApp do provedor recusa
+// evento de OUTRA conta do mesmo espaço, e para isso a guarda pergunta ao banco
+// qual é a conta desta sessão. O `{}` de antes fazia a busca lançar
+// `admin.from is not a function`, e o caso reprovava pelo motivo errado. A conta
+// devolvida é a MESMA do payload deste arquivo — o que se mede aqui é o
+// contrato do webhook, não a guarda (que tem o seu próprio arquivo).
+vi.mock("@/lib/supabase/admin", () => {
+  const cadeia: Record<string, unknown> = {};
+  for (const m of ["select", "eq"]) cadeia[m] = () => cadeia;
+  cadeia.maybeSingle = async () => ({ data: { zernio_account_id: "6a3572a15f7d1751ab117832" }, error: null });
+  return { createAdminClient: () => ({ from: () => cadeia }) };
+});
 
 vi.mock("@/lib/channels/archived", () => ({
   ARCHIVED_AT: "archived_at",
@@ -54,6 +68,20 @@ vi.mock("@/lib/channels/zernio/ingest", () => ({
   aplicarEdicaoZernio: async () => "aplicada",
 }));
 
+// A mensagem nova responde antes de processar: a marca de aceita é dublada e o
+// que a rota agenda no `after()` fica aqui, para o caso rodá-lo depois da resposta.
+const depois = vi.hoisted(() => ({ tarefas: [] as Array<() => Promise<unknown>> }));
+vi.mock("next/server", async (orig) => ({
+  ...(await orig<typeof NextServer>()),
+  after: (tarefa: () => Promise<unknown>) => {
+    depois.tarefas.push(tarefa);
+  },
+}));
+vi.mock("@/lib/channels/entrada-aceita", async (orig) => ({
+  ...(await orig<typeof EntradaAceita>()),
+  aceitarEntrada: async () => true,
+}));
+
 import { lerEnvelopeZernio } from "@/lib/channels/zernio/envelope";
 import { parseZernioInbound } from "@/lib/channels/zernio/webhook";
 import { POST } from "@/app/api/v1/webhooks/channel/[token]/route";
@@ -70,7 +98,7 @@ const REAL = {
     platformMessageId: "wamid.ABC",
     direction: "incoming",
     text: "hola",
-    attachments: [{ type: "image", url: "https://api.exemplo.invalid/m/1" }],
+    attachments: [{ type: "image", url: "https://zernio.com/api/v1/whatsapp/media/abc123" }],
     sender: { phoneNumber: "+595991733685", name: "Marcelo", businessScopedUserId: "PY.138367" },
     sentAt: "2026-08-08T01:00:00.000Z",
     isRead: false,
@@ -80,7 +108,7 @@ const REAL = {
 const pedido = (corpo: unknown) => {
   const cru = typeof corpo === "string" ? corpo : JSON.stringify(corpo);
   return {
-    text: async () => cru,
+    body: new Response(cru).body,
     headers: new Headers({
       "x-zernio-signature": createHmac("sha256", SECRET).update(cru, "utf8").digest("hex"),
     }),
@@ -176,13 +204,16 @@ describe("o payload fora do contrato é recusado, e o campo é nomeado", () => {
 });
 
 describe("a rota — o desfecho que o provider enxerga", () => {
-  it("payload real bem assinado: 200 e a mensagem é ingerida", async () => {
+  it("payload real bem assinado: 200 antes da ingestão, e a mensagem é ingerida depois", async () => {
     ingeridos.length = 0;
     arquivoFechado.length = 0;
+    depois.tarefas.length = 0;
 
     const res = await POST(pedido(REAL), ctx);
 
     expect(res.status).toBe(200);
+    expect(ingeridos, "a resposta esperou a ingestão").toHaveLength(0);
+    for (const tarefa of depois.tarefas.splice(0)) await tarefa();
     expect(ingeridos).toHaveLength(1);
     expect(arquivoFechado[0]).toMatchObject({ status: "processed" });
   });
@@ -208,7 +239,7 @@ describe("a rota — o desfecho que o provider enxerga", () => {
   it("a assinatura continua vindo ANTES do contrato — corpo torto sem HMAC é 401", async () => {
     arquivoFechado.length = 0;
     const res = await POST(
-      { text: async () => '{"message":{"conversationId":1}}', headers: new Headers() } as never,
+      { body: new Response('{"message":{"conversationId":1}}').body, headers: new Headers() } as never,
       ctx,
     );
     expect(res.status).toBe(401);

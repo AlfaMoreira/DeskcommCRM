@@ -14,6 +14,7 @@ import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { env } from "@/lib/env";
 import type { AuditAction } from "./actions";
+import { metadataDaAtribuicaoDoModulo } from "./atribuicao-do-modulo";
 
 export function isServiceRoleConfigured(): boolean {
   const key = env.SUPABASE_SERVICE_ROLE_KEY.trim();
@@ -57,30 +58,68 @@ export async function audit(entry: AuditEntry): Promise<void> {
     const client = isServiceRoleConfigured() ? createAdminClient() : await createClient();
     let supportMetadata: Record<string, unknown> = {};
     try {
-      if (entry.actorUserId && entry.actorAuthSessionId && entry.organizationId && !entry.actorApiTokenId) {
+      if (
+        entry.actorUserId &&
+        entry.actorAuthSessionId &&
+        entry.organizationId &&
+        !entry.actorApiTokenId
+      ) {
         // Callback SameSite=Strict não traz cookie. O state já autenticou ator/sessão;
         // a cerca do callback já revalidou a autorização antes do efeito.
-        const { data: support } = await createAdminClient().from("platform_support_sessions")
+        const { data: support } = await createAdminClient()
+          .from("platform_support_sessions")
           .select("id, access_mode, auth_session_id, ended_at")
-          .eq("actor_user_id", entry.actorUserId).eq("auth_session_id", entry.actorAuthSessionId)
-          .eq("organization_id", entry.organizationId).order("created_at", { ascending: false }).limit(1).maybeSingle();
-        if (support && !support.ended_at) supportMetadata = {
-          support_session_id: support.id, support_access_mode: support.access_mode,
-          support_auth_session_id: support.auth_session_id,
-        };
+          .eq("actor_user_id", entry.actorUserId)
+          .eq("auth_session_id", entry.actorAuthSessionId)
+          .eq("organization_id", entry.organizationId)
+          .order("created_at", { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        if (support && !support.ended_at)
+          supportMetadata = {
+            support_session_id: support.id,
+            support_access_mode: support.access_mode,
+            support_auth_session_id: support.auth_session_id,
+          };
+        if (!supportMetadata.support_session_id) {
+          const { data: agency } = await createAdminClient()
+            .from("agencia_sessoes")
+            .select("id, agencia_id, auth_session_id")
+            .eq("actor_user_id", entry.actorUserId)
+            .eq("auth_session_id", entry.actorAuthSessionId)
+            .eq("organization_id", entry.organizationId)
+            .is("ended_at", null)
+            .order("created_at", { ascending: false })
+            .limit(1)
+            .maybeSingle();
+          if (agency)
+            supportMetadata = {
+              support_session_id: agency.id,
+              support_access_mode: "full",
+              support_auth_session_id: agency.auth_session_id,
+              agency_id: agency.agencia_id,
+            };
+        }
       } else if (entry.actorUserId && !entry.actorApiTokenId) {
         const db = await createClient();
-        const { data: { user } } = await db.auth.getUser();
+        const {
+          data: { user },
+        } = await db.auth.getUser();
         if (user?.id === entry.actorUserId) {
           const { readSupportContext } = await import("@/lib/impersonate/support");
           const support = await readSupportContext(db);
-          if (support && support.organization_id === entry.organizationId) supportMetadata = {
-            support_session_id: support.id, support_access_mode: support.access_mode,
-            support_auth_session_id: support.auth_session_id,
-          };
+          if (support && support.organization_id === entry.organizationId)
+            supportMetadata = {
+              support_session_id: support.id,
+              support_access_mode: support.access_mode,
+              support_auth_session_id: support.auth_session_id,
+              ...(support.agency_id ? { agency_id: support.agency_id } : {}),
+            };
         }
       }
-    } catch { /* Audit principal segue, inclusive sem request (workers). */ }
+    } catch {
+      /* Audit principal segue, inclusive sem request (workers). */
+    }
     const { error } = await client.from("api_audit_log").insert({
       action: entry.action,
       actor_user_id: entry.actorUserId ?? null,
@@ -88,16 +127,62 @@ export async function audit(entry: AuditEntry): Promise<void> {
       organization_id: entry.organizationId ?? null,
       resource_type: entry.resourceType ?? null,
       resource_id: entry.resourceId ?? null,
-      metadata: { ...entry.metadata, ...supportMetadata },
+      metadata: {
+        // Atribuição do módulo conectado (#5306): quem não montou a metadata à mão recebe aqui o
+        // token, o módulo e a pessoa do JWT de contexto; quem montou mantém o que escreveu.
+        ...metadataDaAtribuicaoDoModulo(entry.requestId, entry.actorApiTokenId, entry.actorUserId),
+        ...entry.metadata,
+        ...supportMetadata,
+      },
       request_id: entry.requestId ?? null,
       actor_ip: entry.ip ?? null,
       actor_user_agent: entry.userAgent ?? null,
       bypassed_rls: entry.bypassedRls ?? false,
-      acting_as_platform_admin: !!supportMetadata.support_session_id || (entry.actingAsPlatformAdmin ?? false),
+      acting_as_platform_admin: supportMetadata.agency_id
+        ? false
+        : !!supportMetadata.support_session_id || (entry.actingAsPlatformAdmin ?? false),
     });
     if (error) {
       reportAuditFailure(error.message, entry);
     }
+  } catch (err) {
+    reportAuditFailure(err instanceof Error ? err.message : String(err), entry);
+  }
+}
+
+/**
+ * O mesmo fato de plataforma registrado na auditoria de N organizações, num único insert de N
+ * linhas. Existe para a remoção de uma extensão: cada organização desligada precisa ver em
+ * `/app/audit` por que o guia sumiu, e N chamadas a `audit()` seriam N idas ao banco.
+ *
+ * Não resolve contexto de suporte, porque o único emissor é ação de plataforma, que a guarda de
+ * rota já proíbe durante o acompanhamento de suporte. A falha segue a doutrina: não bloqueia a
+ * mutação e é reportada como a de `audit()`.
+ */
+export async function auditForOrganizations(
+  entry: Omit<AuditEntry, "organizationId" | "actorAuthSessionId">,
+  organizationIds: readonly string[],
+): Promise<void> {
+  if (organizationIds.length === 0) return;
+  try {
+    const client = isServiceRoleConfigured() ? createAdminClient() : await createClient();
+    const { error } = await client.from("api_audit_log").insert(
+      organizationIds.map((organizationId) => ({
+        action: entry.action,
+        actor_user_id: entry.actorUserId ?? null,
+        actor_api_token_id: entry.actorApiTokenId ?? null,
+        organization_id: organizationId,
+        resource_type: entry.resourceType ?? null,
+        resource_id: entry.resourceId ?? null,
+        metadata: entry.metadata ?? {},
+        request_id: entry.requestId ?? null,
+        actor_ip: entry.ip ?? null,
+        actor_user_agent: entry.userAgent ?? null,
+        bypassed_rls: entry.bypassedRls ?? false,
+        acting_as_platform_admin: entry.actingAsPlatformAdmin ?? false,
+      })),
+    );
+    if (error) reportAuditFailure(error.message, entry);
   } catch (err) {
     reportAuditFailure(err instanceof Error ? err.message : String(err), entry);
   }
@@ -110,7 +195,10 @@ export async function audit(entry: AuditEntry): Promise<void> {
  * ferramenta MCP falhava ao auditar ("invalid input syntax for type uuid") e o
  * único sinal era um console.error dentro do contêiner.
  */
-function reportAuditFailure(message: string, entry: AuditEntry): void {
+function reportAuditFailure(
+  message: string,
+  entry: Pick<AuditEntry, "action" | "resourceType" | "organizationId">,
+): void {
   console.error("[audit] insert error", message, { action: entry.action });
   void import("@sentry/nextjs")
     .then((Sentry) => {

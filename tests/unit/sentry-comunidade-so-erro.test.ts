@@ -34,6 +34,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   INTEGRACAO_DE_SESSAO,
+  INTEGRACAO_DE_TRACING,
   integracoesDoCliente,
   isCommunityDsn,
   resolveSentryDsn,
@@ -43,6 +44,7 @@ const PADRAO_FALSO = [
   { name: "InboundFilters" },
   { name: "Breadcrumbs" },
   { name: INTEGRACAO_DE_SESSAO },
+  { name: INTEGRACAO_DE_TRACING },
   { name: "GlobalHandlers" },
 ] as const;
 
@@ -50,6 +52,22 @@ describe("integracoesDoCliente", () => {
   it("no DSN da comunidade a sessão de release health NÃO vai", () => {
     const saida = integracoesDoCliente(PADRAO_FALSO, true).map((i) => i.name);
     expect(saida).not.toContain(INTEGRACAO_DE_SESSAO);
+  });
+
+  /**
+   * `BrowserTracing` instrumenta Web Vitals (CLS/LCP/TTFB) via `PerformanceObserver`
+   * mesmo com `tracesSampleRate: 0` — a amostragem decide se o trace é ENVIADO, não
+   * se o observer é INSTALADO. Achado em produção (2026-09-09): um item `undefined`
+   * na lista de entries (uma extensão de navegador mexendo na Performance API da
+   * página) derrubava o coletor com `TypeError: Cannot read properties of
+   * undefined (reading 'startTime')`, direto no console de quem opera o self-host
+   * — sem nenhum trace chegando a existir para explicar o quê. Tirar a integração
+   * pra quem está no DSN da comunidade elimina o crash de graça: não havia telemetria
+   * nenhuma sendo enviada por ela ali.
+   */
+  it("no DSN da comunidade o tracing/Web Vitals (fonte do crash de PerformanceObserver) NÃO vai", () => {
+    const saida = integracoesDoCliente(PADRAO_FALSO, true).map((i) => i.name);
+    expect(saida).not.toContain(INTEGRACAO_DE_TRACING);
   });
 
   it("no DSN da comunidade o RESTO continua — não é desligar telemetria, é escolher o quê", () => {
@@ -117,6 +135,41 @@ describe("o nome da integração casa com o SDK instalado", () => {
     ).toBeTruthy();
     expect(fonte).toContain(`name: "${INTEGRACAO_DE_SESSAO}"`);
   });
+
+  it("o @sentry/browser instalado ainda chama a integração de tracing assim", () => {
+    const store = path.join(process.cwd(), "node_modules", ".pnpm");
+    const pastas = readdirSync(store).filter((d) => d.startsWith("@sentry+browser@"));
+    expect(
+      pastas.length,
+      "não achei o @sentry/browser no store do pnpm — ENSINE ESTE TESTE",
+    ).toBeGreaterThan(0);
+
+    const fonte = pastas
+      .map((d) =>
+        path.join(
+          store,
+          d,
+          "node_modules/@sentry/browser/build/npm/cjs/prod/tracing/browserTracingIntegration.js",
+        ),
+      )
+      .map((p) => {
+        try {
+          return readFileSync(p, "utf8");
+        } catch {
+          return "";
+        }
+      })
+      .find((c) => c.length > 0);
+
+    expect(
+      fonte,
+      "não achei o módulo de tracing do @sentry/browser — ENSINE ESTE TESTE",
+    ).toBeTruthy();
+    // A constante fica no MESMO arquivo (não é import de outro módulo), então o
+    // literal sobrevive ao build — é o mesmo motivo pelo qual checar o arquivo
+    // isolado (em vez de rodar o SDK inteiro) já é prova suficiente do nome.
+    expect(fonte).toContain(`= "${INTEGRACAO_DE_TRACING}"`);
+  });
 });
 
 /**
@@ -160,8 +213,10 @@ describe("o init do cliente honra a política", () => {
  *
  * Mesma família do e2e que escrevia no banco de produção: o default é a coisa
  * mais perigosa quando o default é "manda para o nosso servidor de verdade".
- * `resolveSentryDsn("")` cai no DSN da comunidade — então a AUSÊNCIA da chave no
- * ambiente da suíte é o que mandava dado de teste para lá.
+ * `resolveSentryDsn("")` caía no DSN da comunidade — era o que mandava dado de
+ * teste para lá. Desde a #4936 o vazio DESLIGA; a linha do `SENTRY_DSN=off`
+ * continua obrigatória porque `off` também é o que protege quem um dia voltar a
+ * dar default a alguma coisa.
  */
 describe("o ambiente da suíte desliga a telemetria", () => {
   it("o gerador do .env.e2e escreve SENTRY_DSN=off", () => {
@@ -180,7 +235,21 @@ describe("o ambiente da suíte desliga a telemetria", () => {
 
   it("e `off` de fato desliga — a guarda acima não vale nada se o valor não desligasse", () => {
     expect(resolveSentryDsn("off")).toBeUndefined();
-    // Controle: o vazio NÃO desliga, e é por isso que a linha acima é obrigatória.
-    expect(isCommunityDsn(resolveSentryDsn(""))).toBe(true);
+    // Controle do contrato novo (#4936): o VAZIO também desliga. Quem quer o
+    // Sentry do projeto pede por nome (`comunidade`, o token do install.sh); o
+    // silêncio do `.env` deixou de ser consentimento.
+    expect(resolveSentryDsn("")).toBeUndefined();
+    expect(resolveSentryDsn("   ")).toBeUndefined();
+    expect(isCommunityDsn(resolveSentryDsn("comunidade"))).toBe(true);
+  });
+
+  it("o token do aceite é o único caminho para o DSN do projeto — e o DSN próprio passa intacto", () => {
+    // `COMUNIDADE` em maiúsculas cai no mesmo token, como o `off` já caía.
+    expect(isCommunityDsn(resolveSentryDsn("Comunidade"))).toBe(true);
+    // DSN literal continua valendo (escolha escrita, não default) e não é
+    // confundido com o da comunidade — é o que decide amostragem e integrações.
+    const proprio = "https://abc123@o0.ingest.sentry.io/42";
+    expect(resolveSentryDsn(`  ${proprio}  `)).toBe(proprio);
+    expect(isCommunityDsn(resolveSentryDsn(proprio))).toBe(false);
   });
 });

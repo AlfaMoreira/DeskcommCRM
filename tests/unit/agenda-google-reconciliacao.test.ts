@@ -104,4 +104,36 @@ describe("reconciliação compartilhada, sem importar títulos nem apagar convid
       { email: "new@example.test", responseStatus: "needsAction" },
     ]);
   });
+  it("o e-mail da ficha entra no PATCH mesmo quando o grupo guest só mudou o convidado", () => {
+    const b = structuredClone(base);
+    b.remote.guest = hash("old@example.test");
+    const patch = delta(
+      {
+        ...a,
+        guest_email: "new@example.test",
+        contact_email: "lead@clinica.test",
+        contact_nome: "Ian",
+      },
+      {
+        ...event,
+        attendees: [
+          { email: "old@example.test", responseStatus: "accepted" },
+          { email: "owner@example.test", organizer: true, responseStatus: "accepted" },
+        ],
+      },
+      b,
+      ["guest"],
+      false,
+    );
+    // A ORDEM de acréscimo é a da lista de convidados (#4006): ficha, depois o
+    // digitado, depois a equipe — a MESMA do corpo do POST. Antes o PATCH
+    // empilhava o digitado na frente da ficha; ordem de `attendees` não tem
+    // significado para o Google, mas ter duas ordens para o mesmo convite é o
+    // tipo de diferença que faz o próximo teste falhar sem motivo.
+    expect(patch.attendees).toEqual([
+      { email: "owner@example.test", organizer: true, responseStatus: "accepted" },
+      { email: "lead@clinica.test", responseStatus: "needsAction", displayName: "Ian" },
+      { email: "new@example.test", responseStatus: "needsAction" },
+    ]);
+  });
 });

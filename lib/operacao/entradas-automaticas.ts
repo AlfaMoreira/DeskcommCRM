@@ -6,13 +6,12 @@
  * as mesmas fontes; SQL duplicado entre os dois faria o sistema mentir para um
  * deles (BRIEFING §3, Decisão 4). Aqui está a regra; a rota e a tool são fachadas.
  *
- * ⚠️ A VALIDAÇÃO DE TENANCY DO FUNIL É REGRA NOVA, E É OBRIGATÓRIA AQUI. A rota
- * usa o client do usuário e a RLS a protege de graça. A tool usa o **service
- * role**, que bypassa RLS: sem o `eq("organization_id", …)` explícito, um
+ * ⚠️ A VALIDAÇÃO DE TENANCY DO FUNIL É OBRIGATÓRIA AQUI. A rota e a tool usam o
+ * **service role**, que bypassa RLS (os segredos da fonte são lidos só por ele,
+ * migration 9794): sem o `eq("organization_id", …)` explícito, um
  * `default_pipeline_id` de outro tenant passaria pela FK (que não conhece
  * organização) e a fonte nasceria despejando contatos no funil de outra empresa.
- * A rota ganha a mesma checagem de graça — defesa em profundidade, e o
- * comportamento dela não muda.
+ * O papel é conferido por quem chama.
  *
  * ⚠️ `secret_encrypted` NUNCA SAI DAQUI. A leitura devolve `has_secret`, como a
  * rota sempre fez: o plaintext aparece uma vez, na resposta de quem o definiu.
@@ -24,6 +23,7 @@ import { ApiError } from "@/lib/api/types";
 import type { Actor } from "@/lib/api/handlers/types";
 import { audit } from "@/lib/audit";
 import { autoriaDaMudanca } from "@/lib/operacao/autoria";
+import type { WebhookFormField } from "@/lib/webhooks/formulario";
 
 type SB = SupabaseClient;
 
@@ -41,14 +41,29 @@ export interface FonteVisivel {
   organization_id: string;
   name: string;
   is_active: boolean;
+  authorize_ai_on_capture: boolean;
+  /** Opção do #2316 — o que a tela usa para pintar o switch da fonte. */
+  update_existing_lead_on_capture: boolean;
+  /** Opção do #3101 — reusar o card aberto do contato no funil da fonte. */
+  reuse_open_lead_on_capture: boolean;
   kind: string;
   path_token: string;
   default_pipeline_id: string;
   default_stage_id: string;
   redirect_to: string | null;
   field_map: Record<string, unknown>;
+  form_fields: WebhookFormField[];
   last_received_at: string | null;
   has_secret: boolean;
+  /** A PÁGINA que esta fonte representa (issue #3768) — a chave de roteamento. */
+  meta_page_id: string | null;
+  /** Opção da fatia 1-bis: buscar as respostas na Graph API. Nasce desligada. */
+  meta_lead_retrieval: boolean;
+  /**
+   * O token de página EXISTE? O valor nunca sai daqui — é o mesmo contrato de
+   * `has_secret`, pelo mesmo motivo: é credencial que lê leads de uma página.
+   */
+  has_meta_page_token: boolean;
   created_at: string;
   updated_at: string;
   last_change_actor_kind: string | null;
@@ -64,12 +79,21 @@ export interface FonteVisivel {
  */
 const COLUNAS =
   "id, organization_id, name, is_active, kind, path_token, default_pipeline_id, default_stage_id, " +
-  "redirect_to, field_map, last_received_at, secret_encrypted, created_at, updated_at, " +
-  "last_change_actor_kind, last_change_at";
+  "redirect_to, field_map, form_fields, last_received_at, secret_encrypted, created_at, updated_at, " +
+  "last_change_actor_kind, last_change_at, authorize_ai_on_capture, update_existing_lead_on_capture, " +
+  "reuse_open_lead_on_capture, meta_page_id, meta_lead_retrieval, meta_page_token_encrypted";
 
 function semSegredo(linha: Record<string, unknown>): FonteVisivel {
-  const { secret_encrypted, ...resto } = linha;
-  return { ...(resto as unknown as Omit<FonteVisivel, "has_secret">), has_secret: secret_encrypted !== null };
+  const { secret_encrypted, meta_page_token_encrypted, ...resto } = linha;
+  return {
+    ...(resto as unknown as Omit<FonteVisivel, "has_secret" | "form_fields" | "has_meta_page_token">),
+    form_fields: Array.isArray(resto.form_fields) ? (resto.form_fields as WebhookFormField[]) : [],
+    has_secret: secret_encrypted !== null,
+    // Dois segredos, dois fatos: o da fonte (assinatura da captação pública) e o
+    // da página (leitura de leads na Graph API). Um booleano só faria a tela
+    // dizer "configurado" para a metade errada.
+    has_meta_page_token: meta_page_token_encrypted !== null && meta_page_token_encrypted !== undefined,
+  };
 }
 
 export async function listarEntradasAutomaticas(
@@ -118,7 +142,7 @@ async function fonteDaOrg(
  * A etapa é conferida contra o funil TAMBÉM: uma etapa da org mas de outro funil
  * faria os contatos entrarem num quadro e caírem numa coluna de outro.
  */
-async function destinoValido(
+export async function destinoValido(
   deps: DepsDaOperacao,
   pipelineId: string,
   stageId: string,
@@ -179,6 +203,7 @@ export interface NovaEntradaAutomatica {
   default_stage_id: string;
   redirect_to?: string | null;
   field_map?: Record<string, string[]>;
+  form_fields?: WebhookFormField[];
   /** Já CIFRADO pelo chamador. A operação nunca vê plaintext de segredo. */
   secret_encrypted?: string | null;
 }
@@ -209,6 +234,7 @@ export async function criarEntradaAutomatica(
       default_pipeline_id: input.default_pipeline_id,
       default_stage_id: input.default_stage_id,
       field_map: input.field_map ?? {},
+      form_fields: input.form_fields ?? [],
       redirect_to: input.redirect_to ?? null,
       ...autoriaDaMudanca(deps.actor),
     })
@@ -316,6 +342,7 @@ export async function recebimentosDaEntrada(
   const { data, error } = await deps.supabase
     .from("webhook_events_log")
     .select("id, received_at, valid_signature, payload_parsed, status")
+    .eq("organization_id", deps.organizationId)
     .eq("webhook_path_token", fonte.path_token)
     .order("received_at", { ascending: false })
     .limit(input.limite);

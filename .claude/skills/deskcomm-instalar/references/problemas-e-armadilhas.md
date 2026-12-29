@@ -66,6 +66,23 @@ seu pooler; o instalador testa a conexão de verdade, então o erro aparece na h
 `baseline.sql` é re-aplicado inteiro e é idempotente; o `update.sh` filtra esse ruído e só alerta
 erro de verdade.
 
+**"deadlock detected" ou "connection to server was lost" ao atualizar.** O banco perdeu uma disputa
+com o CRM no ar, ou a conexão caiu. Quem atualiza a partir de uma versão que já tem a nova passada (veja no CHANGELOG qual a trouxe) vê o `update.sh` aplicar de novo sozinho, até 3 passadas; só sobra aviso se não
+curar, e aí o fim da saída diz "banco NÃO terminou limpo" e mostra
+`bash hostgator-setup-kit/update.sh --to <tag> --force` — repetir num horário calmo completa o banco
+(refaz a atualização inteira, com backup). Não restaure o backup por causa disso. Pelo botão da tela
+o aviso não aparece: leia `.update.log` na pasta do projeto.
+
+**"must be owner" / "permission denied" ao atualizar.** Repetir NÃO cura: a conexão do `.env` não é a
+dona do banco (o caso típico é Supabase próprio com a role menor). Declare `SUPABASE_DB_ADMIN_URL` no
+`.env` e repita com `--force`. O fim da saída do `update.sh` já diz isso.
+
+**Até três "could not create unique index" (`ai_kbv_version_unique`, `ai_kbv_one_active_per_agent`,
+`ai_knowledge_sources_unique_per_agent`).** Aviso falso das atualizações anteriores a essa correção, em quem tem
+materiais do acervo ligados a um agente (o primeiro e o segundo aparecem com dois materiais do mesmo
+agente; o terceiro, com dois ATIVOS do mesmo tipo): o instalador tentava recriar regras antigas que
+ele mesmo apaga logo depois. Nenhum dado está errado — não apague nada. Some na atualização seguinte.
+
 **Seletor de modelo vazio ao criar agente de IA.** O seed de modelos não entrou (instalação antiga).
 `bash hostgator-setup-kit/update.sh` re-aplica o baseline, que traz o insert.
 
@@ -109,9 +126,11 @@ o baseline de hoje deduplica sozinho ao atualizar (`update.sh`), depois reinicie
 
 ## Instalação e atualização
 
-**Instalador exige chave de IA "válida" e para** (issue #670): a documentação diz que dá para
-deixar vazia e cadastrar depois, mas o instalador não aceita. Enquanto isso não muda, consiga a
-chave antes (OpenRouter é o caminho mais rápido de criar).
+**Instalador exigia chave de IA "válida" e parava** (issue #670, **resolvida**): a documentação
+dizia que dava para deixar vazia e cadastrar depois, mas o instalador não aceitava — era preciso
+conseguir a chave antes (OpenRouter é o caminho mais rápido de criar). Agora a chave é opcional:
+dá para instalar sem ela e cadastrar depois em IA › Credenciais; a tela final lembra quem pulou.
+Vale para quem atualizar para a versão seguinte.
 
 **Telemetria ligada sem ninguém escolher** (issue #668): acontece quando o `.env` foi copiado do
 exemplo. Para desligar: `SENTRY_DSN=off` no `.env` e `docker compose -f docker-compose.prod.yml up -d`.
@@ -141,3 +160,29 @@ Em modo host (Hostinger) ele **pergunta** — responda `s`, ou ponha a variável
 `--yes`. Nginx/Apache do host (CloudPanel, cPanel) **não é detectado**: prepare o `.env` com
 `REVERSE_PROXY=traefik` e a rede/entrypoints certos antes, seguindo `docs/runbooks/cloudpanel.md`.
 Nunca desligue o proxy da hospedagem para "liberar as portas" — isso quebra as automações do painel.
+
+## Atrás de NAT (Cloudflare Tunnel)
+
+Se a VPS não tem IP público alcançável — está atrás de NAT ou CGNAT, ou a rede proíbe entrada —
+o Caddy nunca obtém certificado e o domínio não abre. A saída é o **Cloudflare Tunnel**: um
+contêiner abre uma conexão de saída para a Cloudflare, que passa a atender o domínio. Nenhuma
+porta de entrada é necessária.
+
+No `.env`:
+
+```env
+REVERSE_PROXY=cloudflared
+CLOUDFLARE_TUNNEL_TOKEN=<token do túnel>
+```
+
+No painel (Zero Trust > Networks > Tunnels): crie o túnel, copie o token e, em **Public
+Hostnames**, aponte o domínio para `http://app:3000` (nome `app`, não `https`, não o IP do
+host). Ponha `DOMAIN`, `NEXT_PUBLIC_APP_URL` e `NEXT_PUBLIC_ADMIN_URL` no mesmo hostname.
+
+Neste modo o 403 que o Caddy dava a `/api/v1/webhooks/waha` não existe; quem recusa o que chega
+pela borda é o próprio app. Bloquear o caminho também no WAF (`Security > WAF > Custom rules`) é
+camada extra, opcional. A assinatura do remetente vem desligada de fábrica (`/admin/sistema`).
+Detalhes no cabeçalho de `docker-compose.cloudflared.yml`.
+
+**Não funciona no single-server** (Supabase nesta mesma VPS): o instalador recusa, porque as
+APIs do Supabase dependem do Caddy.

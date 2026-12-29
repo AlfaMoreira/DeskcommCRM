@@ -14,12 +14,14 @@
  * STATUS é derivado, nunca coluna: `statusConvite()` decide a partir de
  * `revoked_at` / `accepted_at` / `expires_at`.
  */
+import type { EmailDeliveryError } from "@/lib/email/roteador";
 import { randomUUID } from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
 import { env } from "@/lib/env";
 import { issueInvite } from "@/lib/auth/issue-invite";
 import { signInviteToken } from "@/lib/auth/invite-token";
+import { CAMINHO_DO_ACEITE } from "@/lib/team/caminho-do-aceite";
 import {
   INTERFACE_COMPLETA,
   interfaceSettingsSchema,
@@ -58,8 +60,16 @@ export interface ConviteDeTime {
  * o guardamos —, então re-assinamos com os campos da linha. Qualquer token
  * válido com o mesmo `invite_id` serve; o aceite verifica assinatura, validade,
  * e-mail e revogação.
+ *
+ * `baseUrl` só existe para quem já tem o endereço em mãos e precisa dele antes
+ * de tocar `@/lib/env` — hoje o convite pelo WhatsApp (#5714), cujo módulo
+ * recebe `urlPublica` pelo mesmo contrato dos avisos. O default mantém todos os
+ * chamadores existentes idênticos.
  */
-export function linkDeAceite(row: ConviteDeTime): string {
+export function linkDeAceite(
+  row: ConviteDeTime,
+  baseUrl: string = env.NEXT_PUBLIC_APP_URL,
+): string {
   const token = signInviteToken({
     invite_id: row.id,
     email: row.email,
@@ -70,7 +80,7 @@ export function linkDeAceite(row: ConviteDeTime): string {
     invited_by: row.invited_by ?? undefined,
     interface_settings: row.interface_settings,
   });
-  return `${env.NEXT_PUBLIC_APP_URL.replace(/\/$/, "")}/team/accept-invite/${token}`;
+  return `${baseUrl.replace(/\/$/, "")}${CAMINHO_DO_ACEITE}${token}`;
 }
 
 interface EmitirParams {
@@ -88,6 +98,13 @@ export interface ResultadoEmissao {
   convite: ConviteDeTime;
   accept_url: string;
   email_dispatched: boolean;
+  /**
+   * Por que o e-mail não saiu, quando não saiu. Vocabulário de
+   * `lib/email/roteador.ts`. NÃO é gravado na linha do convite: é o desfecho
+   * desta emissão, e a linha guarda o estado (`email_dispatched`), não o
+   * motivo da última tentativa.
+   */
+  email_error?: EmailDeliveryError;
   /** true = renovou uma linha pendente que já existia (reenvio). */
   renovado: boolean;
 }
@@ -164,6 +181,7 @@ export async function emitirConvite(
     convite: row as ConviteDeTime,
     accept_url: emitido.accept_url,
     email_dispatched: emitido.email_dispatched,
+    email_error: emitido.email_error,
     renovado: !!pendente,
   };
 }
@@ -223,6 +241,7 @@ export async function reenviarConvite(
     convite: row as ConviteDeTime,
     accept_url: emitido.accept_url,
     email_dispatched: emitido.email_dispatched,
+    email_error: emitido.email_error,
     renovado: true,
   };
 }

@@ -22,7 +22,15 @@
 import { createHash } from "node:crypto";
 import { headers } from "next/headers";
 
-import { checkRateLimit, peekRateLimit } from "@/lib/ai/dispatcher/rate-limit";
+import {
+  aplicarPenalidade,
+  checkRateLimit,
+  devolverRateLimit,
+  limparRateLimit,
+  peekRateLimit,
+  segundosDePenalidade,
+} from "@/lib/ai/dispatcher/rate-limit";
+import { ipDoCliente } from "@/lib/http/ip-do-cliente";
 
 export interface AuthRateLimits {
   /** Tentativas por IP na janela. */
@@ -32,24 +40,6 @@ export interface AuthRateLimits {
   windowSec: number;
 }
 
-/**
- * IP do cliente, ou `null` quando não dá para saber.
- *
- * `x-forwarded-for` é o header do proxy; `x-real-ip` é o que Nginx costuma setar
- * sozinho em configurações simples. Nenhum dos dois é confiável contra spoofing —
- * mas o uso aqui é rate limit, onde forjar o header só isola o atacante em outro
- * balde, nunca dá acesso.
- *
- * `null` em vez de uma string sentinela: "não sei de onde veio" precisa ser
- * inexprimível como se fosse uma origem, senão vira balde compartilhado.
- */
-async function clientIp(): Promise<string | null> {
-  const hdrs = await headers();
-  const encaminhado = hdrs.get("x-forwarded-for")?.split(",")[0]?.trim();
-  if (encaminhado) return encaminhado;
-  const real = hdrs.get("x-real-ip")?.trim();
-  return real || null;
-}
 
 function opaque(value: string): string {
   return createHash("sha256").update(value.trim().toLowerCase()).digest("hex").slice(0, 32);
@@ -66,7 +56,7 @@ export async function authRateLimited(
   identifier: string | null,
   limits: AuthRateLimits,
 ): Promise<boolean> {
-  const ip = await clientIp();
+  const ip = ipDoCliente(await headers());
 
   // SEM IP identificável, o limite por IP não entra — e isto é decisão de
   // segurança, não relaxamento.
@@ -143,6 +133,11 @@ export const AUTH_LIMITS = {
   // usado UMA vez na vida de uma conta — 3 por hora por identidade já é
   // folga para quem errou o nome duas vezes.
   org_recovery: { ip: 5, id: 3, windowSec: 3600 },
+  mfa: { ip: 30, id: 3, windowSec: 60 },
+  // Código de recuperação: a janela é a curta do login, e não uma do dia. O
+  // balde é do e-mail apresentado, e quem perdeu o autenticador não tem outra
+  // porta: uma janela longa deixaria um terceiro fechar esta por horas.
+  recovery_code: { ip: 30, id: 5, windowSec: 300 },
 } satisfies Record<string, AuthRateLimits>;
 
 export const __LOGIN_IP_DEFAULT_PARA_TESTE = LOGIN_IP_DEFAULT;
@@ -165,7 +160,360 @@ export async function contaBloqueadaPorFalhas(email: string, limits: AuthRateLim
 }
 
 /** Registra uma senha errada no contador da conta. */
-export async function registrarFalhaDeLogin(email: string, limits: AuthRateLimits): Promise<void> {
-  if (limits.id === undefined) return;
-  await checkRateLimit(`auth:login_fail:id:${opaque(email)}`, limits.id, limits.windowSec);
+export async function registrarFalhaDeLogin(
+  email: string,
+  limits: AuthRateLimits,
+): Promise<DegrauDoBloqueio | null> {
+  if (limits.id !== undefined) {
+    await checkRateLimit(`auth:login_fail:id:${opaque(email)}`, limits.id, limits.windowSec);
+  }
+  // A janela do dia é alimentada pela MESMA falha — é o que impede o ataque de
+  // "5 erros a cada 5 minutos, para sempre": a curta esquece, a do dia não.
+  return registrarFalhaNaRegua(email);
+}
+
+/**
+ * ─── BLOQUEIO PROGRESSIVO POR CONTA (issue #4743, item 1) ──────────────────
+ *
+ * O limite acima é de JANELA CURTA (5 falhas / 5 min) e zera a cada 5 minutos:
+ * 5 erros a cada 5 minutos dão até 1.440 tentativas por dia na MESMA conta,
+ * todo dia, sem ninguém saber. Ele continua valendo exatamente como está — o
+ * que entra aqui é uma SEGUNDA janela, a do DIA, que não zera a cada 5 minutos
+ * e cujo castigo CRESCE com o número de falhas.
+ *
+ * "Dia" aqui é o dia do calendário UTC, não 24 horas desde a primeira falha: a
+ * chave do contador nasce alinhada (`floor(agora / 86400 s)`), então ela vira à
+ * meia-noite UTC. O castigo em curso NÃO vira junto — ele tem TTL próprio.
+ *
+ * ─── O mecanismo é o do `MFA_DIARIO`, não um segundo ───────────────────────
+ *
+ * O segundo fator já fazia isso (`auth:mfa_fail_daily:id:<hash>`, 86400 s):
+ * um balde diário ao lado do balde curto, `peekRateLimit` antes e
+ * `checkRateLimit` depois da falha. A senha passa a ter o mesmo par de baldes.
+ * A única peça nova é o PRAZO do castigo: um contador de janela fixa não sabe
+ * dizer "30 minutos a partir de agora" (a chave nasce alinhada ao início da
+ * janela), então o degrau grava uma penalidade com TTL próprio —
+ * `aplicarPenalidade`, no mesmo módulo de contador, mesmo armazenamento.
+ *
+ * ─── A RÉGUA, com os números ───────────────────────────────────────────────
+ *
+ *   falhas no dia │ castigo │ efeito
+ *   ──────────────┼─────────┼───────────────────────────────────────────────
+ *    5            │  5 min  │ igual à janela curta; o balde do dia só passa
+ *                 │         │ a LEMBRAR (é o degrau 1)
+ *   10            │ 30 min  │ e cada falha nova a partir daí renova os 30 min
+ *
+ * A conta, do jeito mais rápido possível para quem ataca: 10 falhas na
+ * primeira meia hora e depois uma a cada 30 minutos — no máximo 57 por dia
+ * UTC contra a mesma conta (medido em `signInWithPassword.test.ts`), em vez de
+ * ~1.440.
+ *
+ * ─── Por que NÃO há degrau "até redefinir a senha" (decisão do dono) ───────
+ *
+ * A issue sugere um terceiro degrau (20 falhas → trancada até redefinir). Ele
+ * ficou de fora de propósito: quem souber o e-mail do dono poderia trancá-lo
+ * fora do próprio CRM sem saber a senha, e a saída seria o "esqueci a senha"
+ * por e-mail — que numa instalação sem e-mail configurado não chega. O degrau
+ * longo entra junto com o destravamento pelo administrador em Equipe (item 1
+ * da issue) e o aviso ao dono da conta (item 2).
+ *
+ * ─── Enumeração ────────────────────────────────────────────────────────────
+ *
+ * O balde é derivado do E-MAIL APRESENTADO, exista conta ou não — a mesma
+ * decisão que o balde curto já toma. Consequência: quem digita um e-mail que
+ * não existe recebe exatamente a mesma sequência de respostas de quem digita o
+ * e-mail de uma vítima real, inclusive o `rate_limited` a partir da 6ª. Se o
+ * castigo só valesse para contas existentes, o PRÓPRIO bloqueio viraria o
+ * oráculo de enumeração que a issue pede para não criar.
+ */
+export interface DegrauDoBloqueio {
+  /** Falhas dentro da janela do dia que disparam este degrau. */
+  falhas: number;
+  /** Duração do castigo. */
+  segundos: number;
+  /** Evento de auditoria próprio do degrau. */
+  acao: AcaoDeBloqueio;
+}
+
+export type AcaoDeBloqueio = "auth.login_bloqueio_5min" | "auth.login_bloqueio_30min";
+
+/** Janela do dia (vira à meia-noite UTC) — o mesmo 86400 do `MFA_DIARIO`. */
+export const JANELA_DIARIA_DA_CONTA_SEC = 86_400;
+
+export const DEGRAUS_DO_BLOQUEIO: readonly DegrauDoBloqueio[] = [
+  { falhas: 5, segundos: 300, acao: "auth.login_bloqueio_5min" },
+  { falhas: 10, segundos: 1800, acao: "auth.login_bloqueio_30min" },
+];
+
+/** Falhas no dia do degrau mais alto — o `limit` do contador do dia. */
+const FALHAS_DO_ULTIMO_DEGRAU = DEGRAUS_DO_BLOQUEIO[DEGRAUS_DO_BLOQUEIO.length - 1]?.falhas ?? 0;
+
+export interface BloqueioProgressivo {
+  bloqueado: boolean;
+  /** 0 = livre; 1..2 = degrau da régua. */
+  degrau: number;
+  /** Evento de auditoria do degrau ativo (o da última falha registrada). */
+  acao: AcaoDeBloqueio | null;
+  restanteSec: number;
+}
+
+function chaveDiariaDaConta(email: string): string {
+  return `auth:falha_conta_dia:id:${opaque(email)}`;
+}
+
+function chaveDoDegrau(email: string, indice: number): string {
+  return `auth:falha_conta_bloqueio:id:${opaque(email)}:d${indice + 1}`;
+}
+
+/** Falhas da conta no dia UTC corrente (sem incrementar). */
+export async function falhasNaJanelaDiaria(email: string): Promise<number> {
+  return peekRateLimit(chaveDiariaDaConta(email), JANELA_DIARIA_DA_CONTA_SEC);
+}
+
+/** `0` = abaixo do primeiro degrau; `n` = degrau `n` (1..2). */
+export function degrauDeFalhas(falhas: number): number {
+  let degrau = 0;
+  DEGRAUS_DO_BLOQUEIO.forEach((d, i) => {
+    if (falhas >= d.falhas) degrau = i + 1;
+  });
+  return degrau;
+}
+
+/**
+ * A conta está sob castigo? Consulta do degrau mais alto para o mais baixo —
+ * quem chegou ao 2 não pode "cair" para o 1 só porque o castigo do 1 venceu.
+ */
+export async function bloqueioProgressivoDeConta(email: string): Promise<BloqueioProgressivo> {
+  const restantes = await Promise.all(
+    DEGRAUS_DO_BLOQUEIO.map((_, i) => segundosDePenalidade(chaveDoDegrau(email, i))),
+  );
+  for (let i = DEGRAUS_DO_BLOQUEIO.length - 1; i >= 0; i--) {
+    const degrau = DEGRAUS_DO_BLOQUEIO[i];
+    const restanteSec = restantes[i] ?? 0;
+    if (degrau && restanteSec > 0) {
+      return { bloqueado: true, degrau: i + 1, acao: degrau.acao, restanteSec };
+    }
+  }
+  return { bloqueado: false, degrau: 0, acao: null, restanteSec: 0 };
+}
+
+/**
+ * Conta a falha na janela do dia e aplica o castigo do degrau alcançado.
+ *
+ * ZERO sleep: o prazo é o TTL da penalidade, não um temporizador — é o que
+ * torna a janela do dia testável com relógio controlado.
+ *
+ * @returns o degrau que ACABOU de ser disparado (para o evento de auditoria),
+ *   ou `null` quando a falha não mudou o estado do bloqueio.
+ */
+export async function registrarFalhaNaRegua(email: string): Promise<DegrauDoBloqueio | null> {
+  const antes = await bloqueioProgressivoDeConta(email);
+
+  await checkRateLimit(
+    chaveDiariaDaConta(email),
+    FALHAS_DO_ULTIMO_DEGRAU,
+    JANELA_DIARIA_DA_CONTA_SEC,
+  );
+  const falhas = await falhasNaJanelaDiaria(email);
+  const indice = degrauDeFalhas(falhas);
+  const degrau = DEGRAUS_DO_BLOQUEIO[indice - 1];
+  if (!degrau) return null;
+
+  await aplicarPenalidade(chaveDoDegrau(email, indice - 1), degrau.segundos);
+
+  // Já estava castigado neste degrau (o castigo foi renovado, não nasceu
+  // agora): não é um evento novo. Castigo vencido e reincidente É evento novo.
+  return indice > antes.degrau ? degrau : null;
+}
+
+/**
+ * O desbloqueio antecipado: o caminho de redefinir a senha por e-mail.
+ *
+ * Medido no código: `/login` → "esqueci a senha" → `requestPasswordReset`
+ * (manda o link) → `/auth/confirm` (abre a sessão de recuperação) →
+ * `updatePassword` (grava a senha nova). É esse último passo que chama isto.
+ * Zera o balde do dia e os castigos, então a conta volta a aceitar a senha
+ * nova imediatamente — sem esperar os 30 minutos vencerem.
+ */
+export async function liberarBloqueioProgressivo(email: string): Promise<void> {
+  for (let i = 0; i < DEGRAUS_DO_BLOQUEIO.length; i++) {
+    await limparRateLimit(chaveDoDegrau(email, i));
+  }
+  await limparRateLimit(chaveDiariaDaConta(email), [JANELA_DIARIA_DA_CONTA_SEC]);
+}
+
+/**
+ * Bloqueio por falha de TOKEN DE API (`dsk_...`) — o MCP não tinha nenhum
+ * (issue #1447).
+ *
+ * O login já contava falhas; o token de máquina, não. `validateBearerToken`
+ * recusava e seguia, e cada recusa custava um lookup em `api_tokens` — então a
+ * mesma origem podia varrer tokens para sempre a custo zero. Dois baldes,
+ * porque são dois ataques diferentes:
+ *
+ *   - por ORIGEM (`api_token_fail:ip`): quem ADIVINHA — cabeçalho ausente ou
+ *     torto, `dsk_` malformado, hash desconhecido. É o freio de quem varre de
+ *     um lugar só.
+ *   - pelo VALOR APRESENTADO (`api_token_fail:token`, hash SHA256 do que veio
+ *     no header): quem REPETE o mesmo chute, ou o mesmo token já morto
+ *     (revogado, expirado), trocando de IP a cada tentativa — o espelho do
+ *     caso acima, que o balde por IP vê como "1 falha por IP" e não barra.
+ *
+ * `revoked`/`expired` NÃO debitam o balde por origem: quem apresenta um token
+ * que existiu não está adivinhando, e transformar cliente desatualizado em
+ * bloqueio por IP puniria NAT corporativo — exatamente o que `authRateLimited`
+ * evita. Eles debitam só o balde do valor apresentado, que não afeta mais
+ * ninguém.
+ *
+ * `lookup_failed` não conta em balde nenhum: a falha é nossa (banco fora), e
+ * indisponibilidade de infraestrutura não pode virar bloqueio de cliente.
+ *
+ * Sem Redis de pé a contagem cai para a memória do processo — vira teto por
+ * instância, o mesmo aviso que o resto deste módulo já carrega. As funções
+ * aqui falham ABERTO: erro ao consultar o teto não pode virar 500 no meio da
+ * autenticação — o que ele protege é custo, não acesso.
+ */
+export interface TokenFailureLimits {
+  /** Teto por origem, por janela. */
+  ip: number;
+  /** Teto por valor apresentado, por janela. */
+  token: number;
+  windowSec: number;
+}
+
+export const TOKEN_FAILURE_LIMITS: TokenFailureLimits = { ip: 30, token: 5, windowSec: 300 };
+
+export interface FalhaDeTokenOpcoes {
+  /** `true` (default) = também debita o balde por origem: quem ADIVINHOU. */
+  contaNoIp?: boolean;
+}
+
+function tokenFailureIpKey(ip: string): string {
+  return `api_token_fail:ip:${opaque(ip)}`;
+}
+
+function tokenFailureValueKey(plaintext: string): string {
+  return `api_token_fail:token:${opaque(plaintext)}`;
+}
+
+/**
+ * `true` = teto estourado, barre ANTES de resolver o token.
+ *
+ * Consulta sem incrementar: quem incrementa é `registrarFalhaDeToken`, e só
+ * quando a tentativa realmente falhou. Acerto não paga imposto.
+ */
+export async function tokenFailureLimited(
+  plaintext: string | null,
+  limits: TokenFailureLimits = TOKEN_FAILURE_LIMITS,
+): Promise<boolean> {
+  try {
+    const ip = ipDoCliente(await headers());
+    if (ip !== null && (await peekRateLimit(tokenFailureIpKey(ip), limits.windowSec)) >= limits.ip) {
+      return true;
+    }
+    if (
+      plaintext !== null &&
+      (await peekRateLimit(tokenFailureValueKey(plaintext), limits.windowSec)) >= limits.token
+    ) {
+      return true;
+    }
+    return false;
+  } catch (err) {
+    console.error(
+      "[auth.rate-limit] teto de token indisponível (falha aberta)",
+      err instanceof Error ? err.message : err,
+    );
+    return false;
+  }
+}
+
+/**
+ * Registra a tentativa que FALHOU.
+ *
+ * @param plaintext valor apresentado; `null` quando não veio token nenhum
+ *   (cabeçalho ausente/malformado) — aí só o balde por origem existe.
+ */
+export async function registrarFalhaDeToken(
+  plaintext: string | null,
+  opcoes: FalhaDeTokenOpcoes = {},
+  limits: TokenFailureLimits = TOKEN_FAILURE_LIMITS,
+): Promise<void> {
+  const contaNoIp = opcoes.contaNoIp ?? true;
+  try {
+    if (contaNoIp) {
+      const ip = ipDoCliente(await headers());
+      if (ip !== null) {
+        await checkRateLimit(tokenFailureIpKey(ip), limits.ip, limits.windowSec);
+      }
+    }
+    if (plaintext !== null) {
+      await checkRateLimit(tokenFailureValueKey(plaintext), limits.token, limits.windowSec);
+    }
+  } catch (err) {
+    console.error(
+      "[auth.rate-limit] falha ao registrar tentativa de token (falha aberta)",
+      err instanceof Error ? err.message : err,
+    );
+  }
+}
+
+/** Janela longa do segundo fator: só por usuário (o teto por IP é o da janela curta). */
+const MFA_DIARIO = { id: 15, windowSec: 86400 } as const;
+
+/**
+ * Bloqueio por FALHA no segundo fator (MFA/TOTP), contado no servidor — a mesma
+ * dupla proteção do `login`:
+ *  - janela curta (`AUTH_LIMITS.mfa`, 3 falhas / 60s por usuário e 30 por IP);
+ *  - janela diária (`MFA_DIARIO`, 15 falhas / 24h por usuário).
+ *
+ * Toda tela que confere o código do segundo fator usa este mesmo balde:
+ * `verifyMfa` e `updatePassword`.
+ */
+async function baldesDeMfa(
+  userId: string,
+): Promise<{ chave: string; limite: number; janela: number }[]> {
+  const ip = ipDoCliente(await headers());
+  const { mfa } = AUTH_LIMITS;
+  return [
+    { chave: `auth:mfa_fail:id:${opaque(userId)}`, limite: mfa.id, janela: mfa.windowSec },
+    { chave: `auth:mfa_fail_daily:id:${opaque(userId)}`, limite: MFA_DIARIO.id, janela: MFA_DIARIO.windowSec },
+    ...(ip === null
+      ? []
+      : [{ chave: `auth:mfa_fail:ip:${opaque(ip)}`, limite: mfa.ip, janela: mfa.windowSec }]),
+  ];
+}
+
+export async function mfaBloqueadoPorFalhas(userId: string): Promise<boolean> {
+  for (const b of await baldesDeMfa(userId)) {
+    if ((await peekRateLimit(b.chave, b.janela)) >= b.limite) return true;
+  }
+  return false;
+}
+
+/**
+ * Reserva a tentativa ANTES de conferir o código: o incremento é atômico, então
+ * pedidos simultâneos disputam as mesmas vagas. Quem acertou devolve a vaga com
+ * `devolverTentativaDeMfa`; quem errou a deixa contada.
+ *
+ * @returns as falhas da janela curta, contando esta tentativa, ou `null` = barre.
+ */
+export async function reservarTentativaDeMfa(userId: string): Promise<number | null> {
+  // A consulta primeiro: insistir durante o bloqueio não gasta a janela do dia.
+  if (await mfaBloqueadoPorFalhas(userId)) return null;
+  const contagens = await Promise.all(
+    (await baldesDeMfa(userId)).map((b) => checkRateLimit(b.chave, b.limite, b.janela)),
+  );
+  if (contagens.every((c) => c.allowed)) return contagens[0]?.count ?? 1;
+  await devolverTentativaDeMfa(userId);
+  return null;
+}
+
+export async function devolverTentativaDeMfa(userId: string): Promise<void> {
+  await Promise.all((await baldesDeMfa(userId)).map((b) => devolverRateLimit(b.chave, b.janela)));
+}
+
+/** Fator removido por código de recuperação: as falhas do fator antigo não valem para o próximo. */
+export async function liberarBloqueioDeMfa(userId: string): Promise<void> {
+  await limparRateLimit(`auth:mfa_fail:id:${opaque(userId)}`, [AUTH_LIMITS.mfa.windowSec]);
+  await limparRateLimit(`auth:mfa_fail_daily:id:${opaque(userId)}`, [MFA_DIARIO.windowSec]);
 }

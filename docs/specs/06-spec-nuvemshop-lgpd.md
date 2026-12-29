@@ -69,7 +69,7 @@ Conectar o DeskcommCRM ao backend de e-commerce do tenant (Nuvemshop no MVP) de 
 |---|---|---|
 | App embedded vs External | **External** | Mais flexibilidade de UI custom (admin DeskcommCRM tem UX própria); evita iframe sandbox; consent renderizado no domínio Nuvemshop é suficiente |
 | Lib Nuvemshop | **Wrapper próprio em `lib/nuvemshop/`** | SDK oficial PT-BR é incompleto pra webhooks LGPD; wrapper fino sobre `fetch` permite tipagem rigorosa e telemetria custom |
-| Worker runtime | **Vercel Cron + Upstash QStash** pra jobs longos (>30s); Edge Functions pros receivers | Hobby/Pro têm limite de 5/15 min; QStash dá retry e dedupe de fila; mantém stack Vercel-only |
+| Worker runtime | ~~**Vercel Cron + Upstash QStash** pra jobs longos (>30s); Edge Functions pros receivers~~ — **superado**: os serviços `worker` e `scheduler` do `docker-compose.prod.yml` (Spec 07) | A justificativa original ("mantém stack Vercel-only") caiu junto com a premissa: o produto é distribuído como self-host, sem teto de plano serverless; retry e dedupe vivem no `event_log` |
 | Particionamento `webhook_events_log` | **Por mês (`PARTITION BY RANGE (received_at)`)** | Hot 90 dias acessível; partições antigas detacháveis pra cold S3 |
 | Roteamento receiver | **`/api/v1/webhooks/nuvemshop/<event>?t=<webhook_path_token>`** | Token por tenant gerado no onboarding (Spec 01); evita subdomínio dinâmico |
 | Mapeamento status | Tabela canônica + override em `tenant_integrations.store_metadata.stage_mapping` | Configurável por tenant (PRD §3.10) |
@@ -795,7 +795,8 @@ export async function postConnect({ integrationId, organizationId }: PostConnect
 
 ### 4.7 Refresh token rotation worker
 
-Cron `*/15 * * * *` (Vercel Cron) varre `tenant_integrations` com `expires_at < now() + interval '30 minutes'`:
+Cron `*/15 * * * *` **previsto** para o serviço `scheduler` — é planejamento: nenhuma rota de refresh
+existe hoje, confira com `ls app/api/v1/cron` — varrendo `tenant_integrations` com `expires_at < now() + interval '30 minutes'`:
 
 ```typescript
 export async function refreshExpiringTokens() {
@@ -914,6 +915,8 @@ export async function processWebhook(req: NextRequest, expectedEvent: string) {
 ```
 
 ### 5.1 `POST /api/v1/webhooks/nuvemshop/order-created`
+
+> **⚠️ Correção de 30/11/2026 (#5435, #5439).** O pseudocódigo abaixo supõe que o corpo do webhook traz o pedido (`ev.payload.data` com `customer`, itens e total). **Não traz.** Pela documentação da Nuvemshop, todo webhook manda só `store_id` e `event`, e o de pedido acrescenta só `id` (o id do pedido); o receiver real (`app/api/v1/webhooks/nuvemshop/[event]/route.ts`) grava esse corpo cru em `event_log.payload`. O consumidor precisa **buscar o pedido na API da loja** a partir do `id` (como o catálogo já faz com `NuvemshopApiClient` em `workers/rag-indexer.ts`) antes de chamar `mapOrder`, e, se a API falhar, falhar o evento para nova tentativa — nunca consumi-lo. O mesmo vale para `order/paid`, `order/cancelled` e `order/fulfilled` (5.2–5.4). Medido no #5439: aplicar `mapOrder` ao corpo real gera um pedido de R$ 0,00, pendente e sem cliente.
 
 ```typescript
 export async function POST(req: NextRequest) {
@@ -1089,7 +1092,7 @@ async function handleCustomerDataRequest(ev: Event) {
 
 Worker gera export (vide §7.2). SLA D+7 (L-02).
 
-### 5.8 `store/redact` (LGPD massivo)
+### 5.8 `store/redact` (apaga o que veio da loja)
 
 ```typescript
 async function handleStoreRedact(ev: Event) {
@@ -1119,7 +1122,7 @@ async function handleStoreRedact(ev: Event) {
 }
 ```
 
-Worker `lgpd.execute_store_redact` (vide §7.3).
+O esboço acima é o desenho original. O que roda hoje: a rota grava o pedido de LGPD e emite `lgpd.redact_received`, e o `workers/lgpd-redact-worker.ts` (ramo `scope='tenant'`) executa o que está em §7.3.
 
 ### 5.9 Fluxo comum (resumo)
 
@@ -1412,57 +1415,34 @@ export async function executeDataRequest(job: DataRequestJob) {
 
 ### 7.3 Pipeline `store/redact`
 
-Operação grande. Worker `lgpd.execute_store_redact`:
+A Nuvemshop manda o `store/redact` depois que o lojista desinstala o app e pede que se
+apague o que o app recebeu da loja. O worker (`workers/lgpd-redact-worker.ts`, ramo
+`scope='tenant'`) apaga isso, e só isso (doc 564):
 
-```typescript
-export async function executeStoreRedact(job: StoreRedactJob) {
-  const { organizationId, integrationId, emergency } = job;
+1. **Integração:** a linha `tenant_integrations` da Nuvemshop daquela loja vira
+   `status='disconnected'`, `status_reason='store_redact'`; o token de acesso vira bytea vazio
+   e o de renovação vira nulo. `store_metadata.store_id` e `webhook_secret_encrypted` ficam:
+   sem eles a reentrega do mesmo aviso não acharia a organização nem passaria no HMAC. A
+   loja reconectada depois do pedido (`last_sync_at` posterior a `received_at`) não é tocada.
+2. **Pedidos:** `orders` com `external_provider='nuvemshop'` criados até `received_at` são
+   anonimizados como na cascata do contato (payload sem dado pessoal, `customer_external_id`
+   e `contact_id` nulos, `is_anonymized=true`). Pedidos de outras lojas (Yampi, VTEX,
+   Shopify, `external`) ficam.
+3. **O que não é tocado:** contatos, conversas, mensagens, mídia, atividades e
+   `organizations.status`. A integração Nuvemshop nunca cria contato
+   (`workers/nuvemshop-order-worker.ts`): o pedido só se liga a uma ficha que já existia,
+   vinda de outro canal. Quem quer ser apagado chega pelo `customers/redact` ou pelo pedido
+   do titular. Apagar a organização inteira é ato de uma pessoa, pela exclusão na
+   administração da plataforma (`fn_excluir_organizacao`).
+4. **Evidência:** o pedido de LGPD fecha com `result = { scope, orders_unlinked,
+   integration_disconnected, contacts_redacted: 0, organization_status: 'active',
+   callback_status }` e `cascaded_to = { orders }`; audit `lgpd.tenant_redacted` com os
+   mesmos campos. Falha ao desconectar ou num lote de pedidos deixa o pedido em
+   `pending_review` com `error_message='partial_failure'`, para a retentativa ou o
+   reprocessar.
 
-  // Modo emergency: roda em background mas com prioridade alta + audit reforçado
-  await audit('lgpd.store_redact_started', { organizationId, emergency, integrationId });
-
-  // Em batches de 1000 contacts pra evitar lock longo
-  let lastId: string | null = null;
-  const BATCH = 1000;
-  let total = { contacts: 0, conversations: 0, messages: 0, activities: 0, orders: 0 };
-
-  while (true) {
-    const batch = await sql`
-      select id from contacts
-      where organization_id = ${organizationId} and is_anonymized = false
-        ${lastId ? sql`and id > ${lastId}` : sql``}
-      order by id limit ${BATCH}
-    `;
-    if (batch.length === 0) break;
-
-    for (const c of batch) {
-      const cascade = await runRedactTransaction(organizationId, c.id);
-      total.contacts += cascade.contacts;
-      total.conversations += cascade.conversations;
-      total.messages += cascade.messages;
-      total.activities += cascade.activities;
-      total.orders += cascade.orders;
-    }
-    lastId = batch[batch.length - 1].id;
-  }
-
-  // Desconectar OAuth + revogar webhooks
-  const ctx = await loadContext(integrationId);
-  const adapter = await getAdapter('nuvemshop');
-  const subs = (await sql`select webhook_subscriptions from tenant_integrations where id=${integrationId}`).webhook_subscriptions;
-  await adapter.unsubscribeWebhooks(ctx, { externalSubscriptionIds: subs.map((s: any) => s.external_subscription_id) }).catch(() => {});
-
-  await sql`update tenant_integrations set status='disconnected', oauth_access_token_encrypted=fn_encrypt_oauth(''), oauth_refresh_token_encrypted=null where id=${integrationId}`;
-
-  await audit('lgpd.store_redact_executed', {
-    organizationId, integrationId, emergency,
-    cascadedTo: total,
-    completedAt: new Date().toISOString(),
-  });
-
-  await confirmStoreRedactToNuvemshop(integrationId);
-}
-```
+O catálogo de produtos já indexado no acervo do agente (fonte `catalogo`, origem
+`nuvemshop`) não é dado pessoal e não é apagado; sem o token, ele deixa de ser atualizado.
 
 ### 7.4 Confirmation callback à Nuvemshop
 
@@ -1483,7 +1463,7 @@ Eventos canônicos emitidos no `api_audit_log` (formato Spec 01):
 
 - `lgpd.redact_executed` — `{ contact_id, customer_external_id, mode, cascaded_to, source_webhook_log_id, confirmed_at }`
 - `lgpd.data_request_completed` — `{ contact_id, customer_external_id, sha256, delivered_at, deadline, files }`
-- `lgpd.store_redact_executed` — `{ integration_id, cascaded_to, emergency, completed_at }`
+- `lgpd.tenant_redacted` — `{ scope, orders_unlinked, integration_disconnected, contacts_redacted, organization_status, callback_status, attempts, partial_failure }` (store/redact, §7.3)
 - `lgpd.redact_alarm_d10`, `lgpd.data_request_alarm_d5` — disparados quando SLA aproxima
 
 Retenção 5 anos (L-10).
@@ -1701,7 +1681,7 @@ UI tabular: linhas = eventos canônicos; coluna = stage CRM (select sourcing `cr
 | `integration.token_expired` | Worker §4.7 falha | `{integrationId, reason}` |
 | `lgpd.redact_executed` | Worker §7.1 | `{contactId, cascadedTo}` |
 | `lgpd.data_request_completed` | Worker §7.2 | `{contactId, files, sha256}` |
-| `lgpd.store_redact_executed` | Worker §7.3 | `{integrationId, cascadedTo, emergency}` |
+| `lgpd.redact_applied` (scope `tenant`) | Worker §7.3 | `{request_id, orders_unlinked, integration_disconnected, contacts_redacted: 0, organization_status: 'active'}` |
 | `lgpd.redact_alarm_d10` | Cron monitor | `{contactId, dueAt}` |
 | `lgpd.data_request_alarm_d5` | Cron monitor | `{contactId, dueAt}` |
 
@@ -1746,7 +1726,7 @@ CI agendado (semanal) roda contra sandbox Nuvemshop com loja de teste:
 
 - `customer/redact` end-to-end: webhook → cascade → audit → confirm callback. Verifica que tentativa subsequente de UPDATE em contact retorna 403 `lgpd_anonymization_irreversible` (L-04)
 - `customer/data_request` em D-2: SLA monitor não dispara alarme; em D-5: dispara
-- `store/redact` em tenant com 10k contacts: completa em <2h batch; super-admin notificado em <1min do receipt
+- `store/redact` em loja com 10k pedidos: completa em <2h batch, sem tocar contatos nem o estado da organização
 
 ### 12.7 Critérios de pronto
 

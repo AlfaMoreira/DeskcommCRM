@@ -13,12 +13,11 @@
  *
  * ─── Por que existe um fallback, e por que ele não é paliativo ───────────────
  * Neste projeto o código chega ao clone/produção por deploy, e aplicar a
- * migration é passo SEPARADO e manual — já aconteceu de a `main` subir sem ela
- * (memória `project_vercel_deploy_sem_gate_de_schema`). Nesse estado, uma
- * consulta que filtra `archived_at` volta com SQLSTATE 42703 do Postgres,
- * repassado pelo PostgREST. Quem trata isso como "não achei" mostra "nenhum
- * número conectado" numa org que tem canal ligado, ou descarta a mensagem que
- * acabou de entrar.
+ * migration é passo SEPARADO e manual — já aconteceu de a versão nova subir sem
+ * ela. Nesse estado, uma consulta que filtra `archived_at` volta com SQLSTATE
+ * 42703 do Postgres, repassado pelo PostgREST. Quem trata isso como "não achei"
+ * mostra "nenhum número conectado" numa org que tem canal ligado, ou descarta a
+ * mensagem que acabou de entrar.
  *
  * Repetir a consulta SEM o filtro não é degradar: se a coluna não existe, NADA
  * está arquivado, então o resultado sem filtro é o resultado exato. O que o
@@ -54,8 +53,25 @@ export interface DbErrorLike {
 
 /** O erro é "a migration 0106 não rodou neste banco" — e não um erro de verdade. */
 export function isArchivedColumnMissing(error: DbErrorLike | null | undefined): boolean {
+  return isColumnMissing(error, ARCHIVED_AT);
+}
+
+/**
+ * A MESMA pergunta para qualquer coluna que tenha chegado depois do código.
+ *
+ * Existe porque `archived_at` não é a única: `label_color` (#5469, migration
+ * 9665) segue a mesma ordem de deploy, e um `select` que a cite num banco sem
+ * a migration devolve o mesmo 42703. Duplicar a checagem seria duplicar a
+ * mensagem de erro que a torna estreita — o que identifica a coluna é o NOME
+ * dela na mensagem, não o código sozinho (42703 também é coluna inexistente
+ * de verdade).
+ */
+export function isColumnMissing(
+  error: DbErrorLike | null | undefined,
+  coluna: string,
+): boolean {
   if (!error) return false;
-  return COLUNA_AUSENTE.has(error.code ?? "") && (error.message ?? "").includes(ARCHIVED_AT);
+  return COLUNA_AUSENTE.has(error.code ?? "") && (error.message ?? "").includes(coluna);
 }
 
 /**

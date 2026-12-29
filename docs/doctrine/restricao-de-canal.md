@@ -147,10 +147,12 @@ plataforma** (`meta_ads`, o vocabulário que a 0164 já criou para a atribuiçã
 importa o transporte. Provado por construção: plantar `graph.facebook.com` em
 `lib/conversoes/` reprova o `pnpm lint:channels`.
 
-E o invariante 4 vale igual neste eixo. `google_ads` está **declarado sem transporte** no
-registro — não ausente. A lacuna é anterior: sem extrator de `gclid` não há clique capturado
-para reportar. Declarada, ela vira `skipped: 'plataforma_sem_transporte'` no livro-razão, que
-a tela mostra; omitida, viraria `undefined` e o chamador a trataria como bug.
+E o invariante 4 vale igual neste eixo. Uma plataforma do vocabulário que ainda não tem
+transporte fica **declarada no registro com `null`** — não ausente. Declarada, ela vira
+`skipped: 'plataforma_sem_transporte'` no livro-razão, que a tela mostra; omitida, viraria
+`undefined` e o chamador a trataria como bug. Hoje nenhuma está nesse estado — `meta_ads` e
+`google_ads` têm transporte (o do Google desde as migrations 0306/0307); para conferir sem
+confiar nesta linha: `grep -n "TRANSPORTES" -A4 lib/plataformas-de-anuncio/registry.ts`.
 
 ---
 
@@ -224,6 +226,15 @@ oficial. Colar as credenciais é o passo seguinte natural, não um remendo.
 BYO (invariante 6): tela de conexão que valida a credencial na hora (`GET /{phone_number_id}`),
 mostra a URL de webhook e o verify token prontos, e guarda a credencial **por sessão de
 canal, cifrada** — em vez de env global, que hoje limita a instalação a uma WABA só.
+
+**Exceção opt-in, para quem JÁ é Tech Provider (#4074, PR #5113).** Uma instalação que
+já passou pelo App Review e pela verificação pode cadastrar o App ID e o Configuration ID
+do app dela em `/admin/meta`. Com os dois e o App Secret, Conexões › API Oficial mostra
+«Conectar com o Facebook»: a janela da Meta devolve o código, o servidor o troca pelo
+token e grava o canal pelo MESMO caminho do token colado (`lib/channels/meta/gravar-canal-oficial.ts`),
+inclusive em coexistência com o app WhatsApp Business. Sem os três campos nada muda e o
+botão não aparece. Isto não reabre a tabela acima: ninguém vira Tech Provider por causa
+do botão, e **BYO continua sendo o padrão** — o formulário manual segue na mesma tela.
 
 **Lição de método:** eu escrevi "Fase 5 = Embedded Signup" em três planos sem perguntar se
 ela cabia no modelo do produto. Vinha do TomikCRM, que é SaaS — lá faz sentido. Premissa

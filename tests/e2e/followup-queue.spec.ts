@@ -29,7 +29,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./helpers/test";
 
 const CREDS_PATH = path.join(process.cwd(), ".e2e-creds.json");
 // test-results/ é limpo pelo outputDir do Playwright a cada run — preserva as
@@ -61,7 +61,7 @@ async function login(page: Page, email: string): Promise<void> {
   await page.goto("/login");
   await page.locator("#email").fill(email);
   await page.locator("#password").fill(creds.password);
-  await page.getByRole("button", { name: /entrar/i }).click();
+  await page.getByRole("button", { name: "Entrar", exact: true }).click();
   await page.waitForURL(/\/app\//);
 }
 
@@ -169,6 +169,15 @@ test.describe("followup queue — fila unificada (Task 7.1)", () => {
     // next-fire: relativo visível + absoluto (dd/mm/yyyy) como texto secundário.
     await expect(row.locator("td").nth(3)).toContainText(/\d{2}\/\d{2}\/\d{4}/);
     await page.screenshot({ path: path.join(ARTIFACTS_DIR, "followup-7.1-01-queue-populated.png"), fullPage: true });
+
+    // A fila abre em "Em andamento", paginada, e o cabeçalho ordena a fila inteira.
+    await expect(page.getByLabel("Filtrar por status")).toContainText("Em andamento");
+    await expect(page.getByTestId("paginacao-resumo")).toContainText(/Mostrando \d+–\d+ de \d+/);
+    await page.getByTestId("ordenar-status").click();
+    await expect(page.getByRole("columnheader", { name: /Status/ })).toHaveAttribute("aria-sort", "ascending");
+    await page.getByTestId("ordenar-status").click();
+    await expect(page.getByRole("columnheader", { name: /Status/ })).toHaveAttribute("aria-sort", "descending");
+    await page.getByTestId("ordenar-next_fire_at").click();
 
     // --- 2. filtro por status e por fluxo estreitam a lista ---
     await selectFilterOption(page, "Filtrar por status", "Ativo");

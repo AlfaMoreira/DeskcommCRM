@@ -34,7 +34,12 @@ import {
   janelaDeEnvioAberta,
   proximaAberturaDaJanela,
 } from "@/lib/agent-engine/pacing/engine";
-import { parseWarmupCaps } from "@/lib/agent-engine/pacing/store";
+import {
+  fusoDaJanela,
+  parseDiasDaProspeccao,
+  parseHorarioPorDia,
+  parseWarmupCaps,
+} from "@/lib/agent-engine/pacing/store";
 import { logger } from "@/lib/logger";
 
 interface LinhaDeKnobs {
@@ -43,29 +48,41 @@ interface LinhaDeKnobs {
   window_start_hour: number | null;
   window_end_hour: number | null;
   allow_sunday: boolean | null;
+  /** Dias da prospecção (0642). Automação não é prospecção: lido por fidelidade, nunca usado. */
+  prospeccao_dias: unknown;
+  /**
+   * Horário próprio por dia (#5716). A automação/lembrete é DISPARO: a janela
+   * por dia vale aqui como vale para a prospecção.
+   */
+  horario_por_dia: unknown;
   timezone: string | null;
   warmup_daily_caps: unknown;
 }
 
 /**
  * Os knobs em vigor para este número. Sem linha em `channel_knobs` — o caso de
- * quem nunca abriu a tela — devolve os defaults do pacing, que já são
- * 7h–22h em `America/Sao_Paulo`: o comportamento pretendido desde sempre, agora
- * no fuso certo.
+ * quem nunca abriu a tela — devolve os defaults do pacing (7h–22h) no fuso da
+ * ORGANIZAÇÃO: a mesma escada de `fusoDaJanela` que o motor usa.
  */
 export async function knobsDoCanal(
   admin: SupabaseClient,
   organizationId: string,
   channelSessionId: string,
 ): Promise<PacingKnobs> {
-  const { data, error } = await admin
-    .from("channel_knobs")
-    .select(
-      "throttle_ms, jitter_max_ms, window_start_hour, window_end_hour, allow_sunday, timezone, warmup_daily_caps",
-    )
-    .eq("organization_id", organizationId)
-    .eq("channel_session_id", channelSessionId)
-    .maybeSingle();
+  const [{ data, error }, { data: org }] = await Promise.all([
+    admin
+      .from("channel_knobs")
+      .select(
+        "throttle_ms, jitter_max_ms, window_start_hour, window_end_hour, allow_sunday, prospeccao_dias, horario_por_dia, timezone, warmup_daily_caps",
+      )
+      .eq("organization_id", organizationId)
+      .eq("channel_session_id", channelSessionId)
+      .maybeSingle(),
+    // Falha aqui vira `null`, e `fusoDaJanela` cai no padrão: o fuso é
+    // refinamento, e não pode calar o envio.
+    admin.from("organizations").select("timezone").eq("id", organizationId).maybeSingle(),
+  ]);
+  const fusoDaOrg = (org as { timezone?: string | null } | null)?.timezone;
 
   // Falha ABERTA na ação (a automação segue com os defaults) e nomeada no log:
   // uma leitura que falha não pode calar o envio, mas também não pode sumir.
@@ -75,20 +92,46 @@ export async function knobsDoCanal(
       channelSessionId,
       causa: error.message,
     });
-    return { ...PACING_DEFAULTS };
+    return { ...PACING_DEFAULTS, timezone: fusoDaJanela(null, fusoDaOrg) };
   }
   const linha = data as LinhaDeKnobs | null;
-  if (!linha) return { ...PACING_DEFAULTS };
+  if (!linha) return { ...PACING_DEFAULTS, timezone: fusoDaJanela(null, fusoDaOrg) };
 
   const caps = linha.warmup_daily_caps === null ? null : parseWarmupCaps(linha.warmup_daily_caps);
   return {
     throttleMs: linha.throttle_ms ?? PACING_DEFAULTS.throttleMs,
     jitterMaxMs: linha.jitter_max_ms ?? PACING_DEFAULTS.jitterMaxMs,
+    // Automação é disparo em massa — o atraso humano (0499) não se aplica, mas
+    // o tipo PacingKnobs pede os quatro; herdam o default conservador.
+    atrasoNotarMs: PACING_DEFAULTS.atrasoNotarMs,
+    msPorCaractere: PACING_DEFAULTS.msPorCaractere,
+    atrasoMinimoMs: PACING_DEFAULTS.atrasoMinimoMs,
+    atrasoMaximoMs: PACING_DEFAULTS.atrasoMaximoMs,
     windowStartHour: linha.window_start_hour ?? PACING_DEFAULTS.windowStartHour,
     windowEndHour: linha.window_end_hour ?? PACING_DEFAULTS.windowEndHour,
+    // Automação é disparo: nunca lê a janela de resposta (0495). O par espelha o
+    // de disparo só para o tipo fechar, sem ir buscar `resposta_*` no banco.
+    respostaStartHour: linha.window_start_hour ?? PACING_DEFAULTS.windowStartHour,
+    respostaEndHour: linha.window_end_hour ?? PACING_DEFAULTS.windowEndHour,
     allowSunday: linha.allow_sunday ?? PACING_DEFAULTS.allowSunday,
-    timezone: linha.timezone ?? PACING_DEFAULTS.timezone,
+    // Automação é disparo em massa, nunca prospecção: os dias são lidos por
+    // fidelidade do objeto, mas nenhum caminho daqui passa `prospeccao: true`.
+    prospeccaoDias: parseDiasDaProspeccao(linha.prospeccao_dias) ?? PACING_DEFAULTS.prospeccaoDias,
+    // Horário próprio por dia (#5716). Ausente/inválido = par único, como antes.
+    horarioPorDia: parseHorarioPorDia(linha.horario_por_dia),
+    timezone: fusoDaJanela(linha.timezone, fusoDaOrg),
     warmupDailyCaps: caps ?? PACING_DEFAULTS.warmupDailyCaps,
+    // A opção "teto só na abordagem" (#3851) fica DESLIGADA nesta régua de
+    // propósito: a automação/aviso interno não classifica abordagem x follow-up
+    // (não lê o `send_ledger` por contato), e todo envio dela declararia
+    // `abordagem` omitido — que o motor já trata como "conta no teto". Ler o
+    // knob aqui daria a impressão de que ele vale neste caminho sem valer.
+    tetoSoAbordagem: PACING_DEFAULTS.tetoSoAbordagem,
+    // O teto próprio do follow-up (#4063) NÃO vale neste caminho, pelo mesmo motivo
+    // do knob acima: a automação não classifica abordagem x follow-up, então todo
+    // envio dela declara `abordagem` omitido (= conta no teto de abordagem) e o teto
+    // do follow-up — que é o ramo do `abordagem: false` — nunca é alcançado.
+    followupDailyCap: PACING_DEFAULTS.followupDailyCap,
   };
 }
 

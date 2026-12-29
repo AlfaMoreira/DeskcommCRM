@@ -12,20 +12,23 @@ import { motivoDoErro } from "./psql-transporte";
  * Duas classes de defeito se encontram em `organizations.settings`, e nenhuma
  * das duas tinha teste antes desta fase:
  *
- * **1. O UPDATE que casa 0 linhas e devolve sucesso.** A única policy de escrita
- * de `organizations` é `orgs_write_platform_admin` (FOR ALL, `USING
- * fn_is_platform_admin()`). Pelo client de sessão, o UPDATE de um admin de
- * TENANT casa zero linhas — e o PostgREST responde `204 No Content`, porque
- * "nenhuma linha casou o filtro" não é erro. `error` chega `null` no supabase-js,
- * a tela diz "salvo" e nada foi gravado (issue #144). A classe vive em TRÊS
- * comentários longos do repo (`updateTenant.ts:31-49`, `updateBranding.ts:92-99`,
+ * **1. O UPDATE que casa 0 linhas e devolve sucesso.** A escrita de
+ * `organizations` era uma única `orgs_write_platform_admin` (`for all`, `USING
+ * fn_is_platform_admin()`); desde a 9614 (#5422) são `orgs_write_platform_admin`
+ * (UPDATE), `orgs_insert` e `orgs_delete`. Pelo client de sessão, o UPDATE de um
+ * admin de TENANT casa zero linhas — e o PostgREST responde `204 No Content`,
+ * porque "nenhuma linha casou o filtro" não é erro. `error` chega `null` no
+ * supabase-js, a tela diz "salvo" e nada foi gravado (issue #144). A classe vive
+ * em TRÊS comentários longos do repo (`updateTenant.ts:31-49`, `updateBranding.ts:92-99`,
  * a migration 0157) e em nenhum teste: são 50 usos de `writeCountAs` na suíte, e
  * `grep 'update public.organizations' tests/` era vazio.
  *
- * **2. O read-modify-write do jsonb inteiro.** `settings` tem três donos com
- * gates diferentes — a aba Organização (admin), o PATCH de atendimento (manager)
- * e a régua de atrito (manager) — e os três leem o objeto INTEIRO, espalham em
- * memória e regravam o objeto inteiro, em round-trips separados. A perda é
+ * **2. O read-modify-write do jsonb inteiro.** `settings` tem vários donos com
+ * gates diferentes, e cada um lê o objeto INTEIRO, espalha em memória e regrava
+ * o objeto inteiro, em round-trips separados. Quem são hoje:
+ * `git grep -n "update({ settings" -- app lib workers` — a aba Organização saiu
+ * da lista no PR #1209, e é por isso que aqui fica o comando e não o número. A
+ * perda é
  * medida: `visibility_mode` volta de `own` para `all` sem erro em lugar nenhum, e
  * essa chave é lida DIRETO pela RLS (`fn_can_view_conversation`,
  * `fn_can_view_lead`). Um write de COR reverteria, em silêncio, uma decisão de

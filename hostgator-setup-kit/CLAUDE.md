@@ -47,7 +47,8 @@ discordarem, vale o guia; quando o guia e `install.sh` discordarem, vale o insta
 - **Qual IA vai atender** — o instalador pergunta antes das chaves: OpenRouter (uma chave, muitos
   modelos, o mais simples), Anthropic (Claude, padrão do Enter) ou OpenAI. Se não for OpenAI, ele
   pede a chave da OpenAI à parte e **opcional** (áudio e base de conhecimento — dá para cadastrar
-  depois pela tela).
+  depois pela tela). A chave do provedor principal **também é opcional**: dá para instalar sem ela
+  e cadastrar depois pela tela (IA › Credenciais).
 - O **e-mail e a senha** que ela quer para entrar no CRM (o primeiro admin).
 
 ## Passo a passo que você conduz
@@ -63,9 +64,12 @@ discordarem, vale o guia; quando o guia e `install.sh` discordarem, vale o insta
    ```
 
    Ele valida cada resposta na hora, aceita `voltar`, retoma se interromper e mostra uma tela de
-   conferência numerada. Evite `--yes` com o `.env` copiado do exemplo: isso instala no canal móvel
-   `stable` e liga a telemetria sem perguntar (issue #668); se precisar, apague as linhas
-   `*_IMAGE`/`*_PULL_POLICY` e escreva `SENTRY_DSN=off`.
+   conferência numerada. No modo interativo, a telemetria só liga depois de a pessoa aceitar. No
+   modo `--yes`, automação não consente por ninguém: sem escolha anterior o instalador grava
+   `SENTRY_DSN=off`, e uma escolha já registrada é preservada nas reexecuções. E se for usar
+   `--yes` com o `.env` copiado do exemplo, apague antes as linhas `*_IMAGE`/`*_PULL_POLICY`: elas
+   apontam para o canal móvel `stable`, e uma instalação de cliente tem de ficar num número de
+   versão.
 4. **Primeiro acesso.** `https://<domínio>` (o cadeado leva ~1 min), login com o e-mail e a senha do
    admin. **A verificação em duas etapas é opcional** — liga em Configurações › Segurança. No
    onboarding, o WhatsApp é conectado por QR (deixe o app do celular já aberto em Aparelhos
@@ -81,7 +85,7 @@ discordarem, vale o guia; quando o guia e `install.sh` discordarem, vale o insta
 | sem cadeado / site não abre | `getent ahosts <domínio>` vs `curl -s https://api.ipify.org`; portas 80/443; `docker compose -f docker-compose.prod.yml restart caddy` |
 | app reiniciando em loop | `docker compose -f docker-compose.prod.yml logs app \| grep '\[env\] Falha de validação'` — diz a variável que falta |
 | "Network unreachable" no banco | trocar a connection string pela **Session pooler** |
-| "esqueci minha senha" com link para `localhost:3000` | `export SUPABASE_ACCESS_TOKEN=sbp_... && bash hostgator-setup-kit/marca-emails.sh` |
+| "esqueci minha senha" com link para `localhost:3000` | Supabase na nuvem: `export SUPABASE_ACCESS_TOKEN=sbp_... && bash hostgator-setup-kit/marca-emails.sh`. Supabase na VPS (single-server) ou próprio: o token não serve — confira `SITE_URL` e `ADDITIONAL_REDIRECT_URLS` no `.env` do Supabase (no single-server, `.runtime/supabase/.env`) e RECRIE o auth, porque `restart` não relê o `.env`: single-server, `cd .runtime/supabase && docker compose up -d --no-deps auth` (o `dc_supabase` do kit); próprio, `docker compose up -d auth` na pasta do Supabase dele |
 | esqueci a senha / perdi o autenticador | `bash hostgator-setup-kit/reset-password.sh <email>` / `bash hostgator-setup-kit/reset-mfa.sh <email>` |
 | está tudo no ar? | `bash hostgator-setup-kit/healthcheck.sh` |
 

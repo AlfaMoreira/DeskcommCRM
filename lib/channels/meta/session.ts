@@ -19,6 +19,7 @@ export interface MetaWebhookSession {
   id: string;
   organizationId: string;
   wabaId: string | null;
+  phoneNumberId: string | null;
 }
 
 /**
@@ -46,7 +47,7 @@ export async function metaSessionByWebhookToken(
   const base = () =>
     admin
       .from("channel_sessions")
-      .select("id, organization_id, meta_waba_id")
+      .select("id, organization_id, meta_waba_id, meta_phone_number_id")
       .eq("webhook_path_token", token)
       .eq("provider", CHANNEL_PROVIDER_META);
   const { data } = await queryTolerantToMissingArchived(
@@ -59,6 +60,7 @@ export async function metaSessionByWebhookToken(
     id: data.id,
     organizationId: data.organization_id,
     wabaId: data.meta_waba_id ?? null,
+    phoneNumberId: data.meta_phone_number_id ?? null,
   };
 }
 
@@ -79,7 +81,11 @@ export async function metaSessionForOrg(
   const base = () =>
     admin
       .from("channel_sessions")
-      .select("id, organization_id, meta_waba_id")
+      // `meta_phone_number_id` entra na seleção porque é a segunda metade da chave da
+      // credencial (`organization_id` + ele): sem o número, quem chama não tem como
+      // pedir a credencial DESTA sessão e volta a olhar o ambiente — que é o defeito
+      // que a fatia F4 da #850 fecha.
+      .select("id, organization_id, meta_waba_id, meta_phone_number_id")
       .eq("organization_id", organizationId)
       .eq("provider", CHANNEL_PROVIDER_META)
       .order("created_at", { ascending: true })
@@ -94,5 +100,98 @@ export async function metaSessionForOrg(
     id: data.id,
     organizationId: data.organization_id,
     wabaId: data.meta_waba_id ?? null,
+    phoneNumberId: data.meta_phone_number_id ?? null,
   };
+}
+
+/**
+ * A CONTA (WABA) da conexão oficial que atende este número — a chave com que se
+ * gerencia modelo pela tela (#3635).
+ *
+ * `sessionRef` deste canal é o `phone_number_id` (ver `resolveSessionRef`), e é
+ * por ele que a credencial é achada — mas a coleção de modelos vive na CONTA, não
+ * no número: `POST /{waba_id}/message_templates`. Resolver a WABA pela MESMA
+ * sessão que assina a chamada é o que impede uma organização alcançar o modelo
+ * de outra: o par `(organization_id, meta_phone_number_id)` é único por conta e
+ * a linha arquivada não conta (mesmo recorte do índice da 0165).
+ *
+ * `null` = conexão sem WABA gravada (base anterior à 0144) ou número que não é
+ * desta organização. Quem chama transforma isso em erro claro, nunca em chamada
+ * "no escuro".
+ */
+export async function metaWabaDoNumero(
+  organizationId: string,
+  phoneNumberId: string,
+): Promise<string | null> {
+  if (!organizationId || !phoneNumberId) return null;
+  const admin = createAdminClient();
+  const base = () =>
+    admin
+      .from("channel_sessions")
+      .select("meta_waba_id")
+      .eq("organization_id", organizationId)
+      .eq("provider", CHANNEL_PROVIDER_META)
+      .eq("meta_phone_number_id", phoneNumberId);
+  const { data, error } = await queryTolerantToMissingArchived(
+    () => base().is(ARCHIVED_AT, null).maybeSingle(),
+    () => base().maybeSingle(),
+  );
+  if (error) {
+    // Falha de leitura FECHA a ação: com `null` no lugar do erro a chamada
+    // sairia para a WABA errada (ou para o ambiente), que é a classe de defeito
+    // que a #236 pagou caro para descobrir.
+    throw new Error(`meta_waba_lookup_failed: ${error.code ?? "sem_codigo"} ${error.message ?? ""}`.trim());
+  }
+  const waba = data?.meta_waba_id;
+  return typeof waba === "string" && waba.length > 0 ? waba : null;
+}
+
+/** O token autentica a empresa. O número da entrega determina a sessão da mensagem. */
+export async function metaSessaoDoStatus(
+  organizationId: string,
+  phoneNumberId: string,
+  wabaId: string,
+): Promise<string | null> {
+  const admin = createAdminClient();
+  const base = () =>
+    admin.from("channel_sessions").select("id")
+      .eq("organization_id", organizationId)
+      .eq("provider", CHANNEL_PROVIDER_META)
+      .eq("meta_phone_number_id", phoneNumberId)
+      .eq("meta_waba_id", wabaId);
+  const { data, error } = await queryTolerantToMissingArchived(
+    () => base().is(ARCHIVED_AT, null).maybeSingle(),
+    () => base().maybeSingle(),
+  );
+  if (error) throw new Error("meta_status_sessao_indisponivel");
+  return data?.id ?? null;
+}
+
+/** Entregas antigas sem número só usam um candidato quando ele é único na conta. */
+export async function metaSessaoUnicaDoStatus(
+  organizationId: string,
+  wabaId: string,
+  externalId: string,
+): Promise<string | null> {
+  const admin = createAdminClient();
+  const sessoesDaConta = () =>
+    admin.from("channel_sessions").select("id")
+      .eq("organization_id", organizationId)
+      .eq("provider", CHANNEL_PROVIDER_META)
+      .eq("meta_waba_id", wabaId);
+  const { data: sessoes, error: erroSessoes } = await queryTolerantToMissingArchived(
+    async () => sessoesDaConta().is(ARCHIVED_AT, null),
+    async () => sessoesDaConta(),
+  );
+  if (erroSessoes) throw new Error("meta_status_sessao_indisponivel");
+  if (!sessoes?.length) return null;
+
+  const { data: mensagens, error } = await admin.from("messages").select("channel_session_id")
+    .eq("organization_id", organizationId)
+    .in("channel_session_id", sessoes.map(({ id }) => id))
+    .eq("external_id", externalId)
+    .eq("direction", "outbound")
+    .limit(2);
+  if (error) throw new Error("meta_status_sessao_indisponivel");
+  return mensagens?.length === 1 ? mensagens[0]?.channel_session_id ?? null : null;
 }

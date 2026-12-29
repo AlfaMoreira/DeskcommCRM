@@ -11,6 +11,7 @@ import {
   crmGetQueueStatus,
 } from "@/lib/mcp/tools/governance";
 import { getQueueStatus } from "@/lib/routing/queue";
+import { logger } from "@/lib/logger";
 import type { McpContext } from "@/lib/mcp/types";
 
 vi.mock("@/lib/audit", () => ({ audit: vi.fn().mockResolvedValue(undefined) }));
@@ -129,9 +130,31 @@ describe("crm_assign_conversation", () => {
           p_reason: "transfer",
           p_expected_assignee: null,
           p_enforce_expected: true,
+          p_source_job_id: null,
         },
       },
     ]);
+  });
+
+  it("dentro do turno, informa o job de origem (é o que impede a revogação do próprio turno)", async () => {
+    const cap = makeCap();
+    const ctx = makeCtx(convAssigned(null), cap);
+    // `sourceJobId` é do RUNTIME: o modelo não escreve este campo, e é por isso
+    // que ele pode poupar o job da revogação sem abrir porta para a IA.
+    await crmAssignConversation.handler(
+      { conversation_id: CONV, to_user_id: USER_A, reason: "transfer" },
+      { ...ctx, sourceJobId: "job-do-turno" },
+    );
+    expect(cap.rpc[0]!.args.p_source_job_id).toBe("job-do-turno");
+  });
+
+  it("fora do turno (rota MCP, Inbox), não informa origem: nulo", async () => {
+    const cap = makeCap();
+    await crmAssignConversation.handler(
+      { conversation_id: CONV, to_user_id: USER_A, reason: "transfer" },
+      makeCtx(convAssigned(null), cap),
+    );
+    expect(cap.rpc[0]!.args.p_source_job_id).toBeNull();
   });
 
   it("corrida: 2 assigns idênticos ⇒ optimistic lock deixa 1 evento (2º idempotente)", async () => {
@@ -174,14 +197,54 @@ describe("crm_assign_conversation", () => {
     expect(cap.rpc).toEqual([]);
   });
 
-  it("cross-org negado: fn RAISE (guard INB-06a) ⇒ erro", async () => {
-    const cap = makeCap({ rpcResult: { data: null, error: { message: "destino não é membro" } } });
-    await expect(
-      crmAssignConversation.handler(
-        { conversation_id: CONV, to_user_id: USER_B, reason: "transfer" },
-        makeCtx(convAssigned(null), cap),
-      ),
-    ).rejects.toThrow(/membro/);
+  it("cross-org negado: fn RAISE (guard INB-06a) ⇒ erro com o nome da recusa, que também fica no log", async () => {
+    const noLog = vi.spyOn(logger, "error").mockImplementation(() => {});
+    // O texto é o que a função do banco levanta de verdade (`fn_conversation_assign`).
+    const cap = makeCap({ rpcResult: { data: null, error: { message: "assignee_not_eligible_member" } } });
+    const erro = await crmAssignConversation
+      .handler({ conversation_id: CONV, to_user_id: USER_B, reason: "transfer" }, makeCtx(convAssigned(null), cap))
+      .then(
+        () => null,
+        (e: Error) => e,
+      );
+
+    // O nome inteiro, e só ele: é a recusa que a função do banco escreveu para ser lida.
+    expect(erro?.message).toBe("assignee_not_eligible_member");
+    expect(noLog).toHaveBeenCalledWith(
+      "[mcp] a ferramenta não concluiu",
+      expect.objectContaining({
+        onde: "crm_assign_conversation.atribuir",
+        request_id: "req",
+        error: "assignee_not_eligible_member",
+      }),
+    );
+    noLog.mockRestore();
+  });
+
+  it("a atribuição não concluiu por motivo interno: a mensagem diz o que fazer, e o detalhe fica no log", async () => {
+    const detalhe = "detalhe-sentinela do teste 3f9b, linha 4";
+    const noLog = vi.spyOn(logger, "error").mockImplementation(() => {});
+    const cap = makeCap({ rpcResult: { data: null, error: { message: detalhe, code: "57014" } } });
+    const erro = await crmAssignConversation
+      .handler({ conversation_id: CONV, to_user_id: USER_B, reason: "transfer" }, makeCtx(convAssigned(null), cap))
+      .then(
+        () => null,
+        (e: Error) => e,
+      );
+
+    expect(erro?.message).toMatch(/tente de novo/i);
+    expect(erro?.message).toContain("request_id req ");
+    expect(erro?.message).not.toContain(detalhe);
+    expect(noLog).toHaveBeenCalledWith(
+      "[mcp] a ferramenta não concluiu",
+      expect.objectContaining({
+        onde: "crm_assign_conversation.atribuir",
+        request_id: "req",
+        error: detalhe,
+        code: "57014",
+      }),
+    );
+    noLog.mockRestore();
   });
 
   it("input inválido: to_user_id null com reason=transfer ⇒ ZodError", async () => {
@@ -237,6 +300,20 @@ describe("crm_manage_tags", () => {
     expect(cap.updates).toContainEqual({ table: "contacts", values: { tags: ["novo"] } });
   });
 
+  // O que já estava gravado pode estar em caixa mista no banco (dado anterior à
+  // #1224): sem normalizar o que está lá, `remove: ["vip"]` não alcança o "VIP" e
+  // o marcador fica impossível de tirar pela MCP.
+  it("contact: remove alcança o marcador gravado em caixa mista", async () => {
+    const cap = makeCap();
+    const res = (await crmManageTags.handler(
+      { target_kind: "contact", target_id: CONV, add: undefined, remove: ["vip"] },
+      makeCtx(withTags("contacts", ["VIP"]), cap),
+    )) as { tags: string[] };
+
+    expect(res.tags).toEqual([]);
+    expect(cap.updates).toContainEqual({ table: "contacts", values: { tags: [] } });
+  });
+
   it("tag > 40 chars rejeitada", async () => {
     const cap = makeCap();
     await expect(
@@ -280,6 +357,104 @@ describe("crm_manage_tags", () => {
 });
 
 // ---------------------------------------------------------------------------
+// crm_manage_tags — o evento "ganhou tag", igual à tela
+// ---------------------------------------------------------------------------
+
+describe("crm_manage_tags emite tag_added como a tela", () => {
+  const CONTACT = "55555555-5555-4555-8555-555555555555";
+  const emitidos = (cap: Captures) =>
+    cap.rpc.filter((c) => c.fn === "emit_event").map((c) => c.args);
+  const linha = (table: string, row: Record<string, unknown>): Resolver => (q) =>
+    q.terminal === "maybeSingle" && q.table === table
+      ? { data: row, error: null }
+      : { data: null, error: null };
+
+  it("contact: tag nova emite contact.tag_added só com as novas, e a origem do atendimento", async () => {
+    const cap = makeCap({ rpcResult: { data: { observado: true }, error: null } });
+    await crmManageTags.handler(
+      { target_kind: "contact", target_id: CONTACT, add: ["VCA", "antiga"], remove: undefined },
+      makeCtx(linha("contacts", { id: CONTACT, tags: ["antiga"] }), cap),
+    );
+
+    const [evento, ...resto] = emitidos(cap);
+    expect(resto).toEqual([]);
+    expect(evento).toMatchObject({
+      p_event_type: "contact.tag_added",
+      p_entity_kind: "contact",
+      p_entity_id: CONTACT,
+      p_organization_id: ORG,
+      p_payload: {
+        added_tags: ["vca"],
+        tags: ["antiga", "vca"],
+        service_origin: { kind: "command", observed: { observado: true } },
+      },
+    });
+    expect(cap.rpc).toContainEqual({
+      fn: "fn_service_observe_command",
+      args: { p_org: ORG, p_contact: CONTACT },
+    });
+  });
+
+  it("lead: tag nova emite lead.tag_added com a origem do contato do card", async () => {
+    const cap = makeCap({ rpcResult: { data: { observado: true }, error: null } });
+    await crmManageTags.handler(
+      { target_kind: "lead", target_id: CONV, add: ["vca"], remove: undefined },
+      makeCtx(linha("crm_leads", { id: CONV, tags: [], contact_id: CONTACT }), cap),
+    );
+
+    expect(emitidos(cap)).toEqual([
+      expect.objectContaining({
+        p_event_type: "lead.tag_added",
+        p_entity_kind: "crm_lead",
+        p_entity_id: CONV,
+        p_payload: expect.objectContaining({ added_tags: ["vca"], tags: ["vca"] }),
+      }),
+    ]);
+    expect(cap.rpc).toContainEqual({
+      fn: "fn_service_observe_command",
+      args: { p_org: ORG, p_contact: CONTACT },
+    });
+  });
+
+  it("tag que o contato já tinha não emite", async () => {
+    const cap = makeCap();
+    await crmManageTags.handler(
+      { target_kind: "contact", target_id: CONTACT, add: ["vca"], remove: undefined },
+      makeCtx(linha("contacts", { id: CONTACT, tags: ["vca"] }), cap),
+    );
+    expect(emitidos(cap)).toEqual([]);
+  });
+
+  it("só remover não emite", async () => {
+    const cap = makeCap();
+    await crmManageTags.handler(
+      { target_kind: "contact", target_id: CONTACT, add: undefined, remove: ["vca"] },
+      makeCtx(linha("contacts", { id: CONTACT, tags: ["vca"] }), cap),
+    );
+    expect(emitidos(cap)).toEqual([]);
+  });
+
+  it("conversa não tem evento de tag: não emite", async () => {
+    const cap = makeCap();
+    await crmManageTags.handler(
+      { target_kind: "conversation", target_id: CONV, add: ["vca"], remove: undefined },
+      makeCtx(linha("conversations", { id: CONV, tags: [] }), cap),
+    );
+    expect(emitidos(cap)).toEqual([]);
+  });
+
+  it("falha ao emitir não desfaz a tag gravada", async () => {
+    const cap = makeCap({ rpcResult: { data: null, error: { message: "fora do ar" } } });
+    const res = (await crmManageTags.handler(
+      { target_kind: "contact", target_id: CONTACT, add: ["vca"], remove: undefined },
+      makeCtx(linha("contacts", { id: CONTACT, tags: [] }), cap),
+    )) as { tags: string[] };
+    expect(res.tags).toEqual(["vca"]);
+    expect(cap.updates).toContainEqual({ table: "contacts", values: { tags: ["vca"] } });
+  });
+});
+
+// ---------------------------------------------------------------------------
 // crm_get_queue_status
 // ---------------------------------------------------------------------------
 
@@ -287,12 +462,12 @@ describe("crm_get_queue_status", () => {
   const now = new Date("2026-07-18T12:00:00.000Z");
   // Fila: 3 conversas esperando 10/20/30s ⇒ avg 20s. 2 atendentes elegíveis.
   const resolve: Resolver = (q) => {
-    if (q.table === "conversations" && q.select === "last_inbound_at") {
+    if (q.table === "conversations" && q.select === "awaiting_since") {
       return {
         data: [
-          { last_inbound_at: new Date(now.getTime() - 10_000).toISOString() },
-          { last_inbound_at: new Date(now.getTime() - 20_000).toISOString() },
-          { last_inbound_at: new Date(now.getTime() - 30_000).toISOString() },
+          { awaiting_since: new Date(now.getTime() - 10_000).toISOString() },
+          { awaiting_since: new Date(now.getTime() - 20_000).toISOString() },
+          { awaiting_since: new Date(now.getTime() - 30_000).toISOString() },
         ],
         error: null,
       };

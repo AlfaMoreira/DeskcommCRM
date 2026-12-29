@@ -7,7 +7,7 @@
  *  - shape ANTIGO intacto (nada renomeado/removido — consumidor atual não quebra);
  *  - fixtures dos 3 estados: atribuída (user), na fila, IA atendendo;
  *  - COERÊNCIA da queue_position: o número da tool = a posição na MESMA ordem que
- *    o inbox (G5-03 / gov-5d): last_inbound_at ASC, id ASC — computada de forma
+ *    o inbox (G5-03 / gov-5d): awaiting_since ASC, id ASC — computada de forma
  *    independente e comparada;
  *  - LGPD: só id + nome do usuário no payload; nunca email/telefone/metadata.
  */
@@ -36,24 +36,44 @@ const USER_B = "33333333-3333-4333-8333-333333333333"; // Bob
 const STAGE_1 = "55555555-5555-4555-8555-555555555551";
 
 const USER_NAMES: Record<string, string> = { [USER_A]: "Alice", [USER_B]: "Bob" };
+// Tem nome na instalação, mas NÃO é membro de ORG: o nome não pode sair.
+const USER_FORA = "44444444-4444-4444-8444-444444444444";
+const NOMES_NA_INSTALACAO: Record<string, string> = { ...USER_NAMES, [USER_FORA]: "Carol" };
+const MEMBROS_DE_ORG = [USER_A, USER_B];
 
 // Fila: 3 conversas com tempos de espera conhecidos (oldest = pos 1).
 const CONV_OLD = "aaaaaaaa-0000-4000-8000-000000000001";
 const CONV_MID = "aaaaaaaa-0000-4000-8000-000000000002";
 const CONV_NEW = "aaaaaaaa-0000-4000-8000-000000000003";
+// Fila: 3 conversas com tempos de espera conhecidos (oldest = pos 1). A coluna
+// da espera é o awaiting_since (`ORDEM_DA_ESPERA`); o CONV_OLD guarda o
+// last_inbound_at mais NOVO de propósito, para que a ordem emule a régua viva e
+// não a antiga (que dava a ele a ÚLTIMA posição).
 const now = Date.now();
 const QUEUE_ROWS = [
-  { id: CONV_NEW, last_inbound_at: new Date(now - 2 * 60_000).toISOString() },
-  { id: CONV_OLD, last_inbound_at: new Date(now - 30 * 60_000).toISOString() },
-  { id: CONV_MID, last_inbound_at: new Date(now - 10 * 60_000).toISOString() },
+  {
+    id: CONV_NEW,
+    awaiting_since: new Date(now - 2 * 60_000).toISOString(),
+    last_inbound_at: new Date(now - 2 * 60_000).toISOString(),
+  },
+  {
+    id: CONV_OLD,
+    awaiting_since: new Date(now - 30 * 60_000).toISOString(),
+    last_inbound_at: new Date(now).toISOString(),
+  },
+  {
+    id: CONV_MID,
+    awaiting_since: new Date(now - 10 * 60_000).toISOString(),
+    last_inbound_at: new Date(now - 10 * 60_000).toISOString(),
+  },
 ];
 
-/** Ordem canônica do inbox (G5-03): last_inbound_at ASC, id ASC. */
-function inboxOrder(rows: Array<{ id: string; last_inbound_at: string }>): string[] {
+/** Ordem canônica do inbox (G5-03): awaiting_since ASC, id ASC. */
+function inboxOrder(rows: Array<{ id: string; awaiting_since: string }>): string[] {
   return [...rows]
     .sort(
       (a, b) =>
-        a.last_inbound_at.localeCompare(b.last_inbound_at) || a.id.localeCompare(b.id),
+        a.awaiting_since.localeCompare(b.awaiting_since) || a.id.localeCompare(b.id),
     )
     .map((r) => r.id);
 }
@@ -68,15 +88,25 @@ type Resolver = (q: Q) => { data?: unknown; error?: unknown };
 function makeSupabase(resolve: Resolver) {
   const from = (table: string) => {
     const q: Q = { table, select: null, terminal: "then" };
+    let orgFiltrada: unknown = null;
+    // Vínculos de verdade: só quem é membro da org filtrada.
+    const vinculos = () => ({
+      data: orgFiltrada === ORG ? MEMBROS_DE_ORG.map((user_id) => ({ user_id })) : [],
+      error: null,
+    });
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const chain: any = {
       select: (cols: string) => {
         q.select = cols;
         return chain;
       },
-      eq: () => chain,
+      eq: (col: string, v: unknown) => {
+        if (col === "organization_id") orgFiltrada = v;
+        return chain;
+      },
       is: () => chain,
       in: () => chain,
+      not: () => chain,
       or: () => chain,
       contains: () => chain,
       ilike: () => chain,
@@ -84,25 +114,32 @@ function makeSupabase(resolve: Resolver) {
       limit: () => chain,
       maybeSingle: () => Promise.resolve(resolve({ ...q, terminal: "maybeSingle" })),
       then: (res: (v: unknown) => unknown) =>
-        Promise.resolve(resolve({ ...q, terminal: "then" })).then(res),
+        Promise.resolve(
+          table === "user_organizations" ? vinculos() : resolve({ ...q, terminal: "then" }),
+        ).then(res),
     };
     return chain;
   };
   return {
     from,
-    auth: {
-      admin: {
-        getUserById: (id: string) =>
-          Promise.resolve({
-            data: id in USER_NAMES ? { user: { user_metadata: { full_name: USER_NAMES[id] } } } : { user: null },
-            error: null,
-          }),
-      },
+    // O nome do responsável vem de UMA consulta a `fn_nomes_dos_membros`
+    // (#4326, fatia 3); a função devolve só quem tem vínculo com a org pedida.
+    rpc: (funcao: string, args: { p_org: string; p_ids: string[] }) => {
+      if (funcao !== "fn_nomes_dos_membros") {
+        return Promise.resolve({ data: null, error: { message: "rpc inesperado" } });
+      }
+      const daOrg = args.p_org === ORG ? MEMBROS_DE_ORG : [];
+      return Promise.resolve({
+        data: args.p_ids
+          .filter((id) => daOrg.includes(id))
+          .map((id) => ({ user_id: id, full_name: NOMES_NA_INSTALACAO[id] ?? null, email: null })),
+        error: null,
+      });
     },
   };
 }
 
-function makeCtx(resolve: Resolver): McpContext {
+function makeCtx(resolve: Resolver, cima: Partial<McpContext> = {}): McpContext {
   return {
     organizationId: ORG,
     role: "agent",
@@ -111,6 +148,7 @@ function makeCtx(resolve: Resolver): McpContext {
     requestId: "req",
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     supabase: makeSupabase(resolve) as any,
+    ...cima,
   } as McpContext;
 }
 
@@ -221,6 +259,23 @@ describe("crm_get_conversation — governança + shape", () => {
     expect(res.channel).toBe("whatsapp");
   });
 
+  it("o nome do atendente só sai para membro da organização do token", async () => {
+    const row = convRow({
+      id: CONV_OLD,
+      status: "claimed",
+      assigned_to_user_id: USER_FORA,
+      assignee_kind: "user",
+      assigned_at: new Date(now).toISOString(),
+    });
+    const res = (await crmGetConversation.handler(
+      { conversation_id: CONV_OLD },
+      makeCtx(convResolver(row)),
+    )) as Record<string, unknown>;
+
+    expect(res.assigned_to_user_id).toBe(USER_FORA);
+    expect(res.assigned_to_user_name).toBeNull();
+  });
+
   it("NA FILA: assignee_kind=null, sem nome, queue_position preenchida", async () => {
     // O FIXTURE GANHOU O SILÊNCIO, e a mudança não é cosmética.
     //
@@ -277,7 +332,7 @@ describe("crm_get_conversation — governança + shape", () => {
 // ---------------------------------------------------------------------------
 
 describe("crm_list_conversations — coerência queue_position ↔ inbox", () => {
-  it("as 3 conversas na fila recebem a posição da ordem do inbox (last_inbound_at ASC, id ASC)", async () => {
+  it("as 3 conversas na fila recebem a posição da ordem do inbox (awaiting_since ASC, id ASC)", async () => {
     // Handler de list retorna as 3 conversas da fila.
     const rows = QUEUE_ROWS.map((r) =>
       convRow({ id: r.id, status: "open", assigned_to_user_id: null, last_inbound_at: r.last_inbound_at }),
@@ -395,5 +450,105 @@ describe("crm_get_lead / crm_list_leads — governança + shape", () => {
     const keys = Object.keys(lead);
     expect(keys).not.toContain("owner_email");
     expect(keys).not.toContain("owner_phone");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// crm_get_lead — a marca "A IA pode ler" do campo do funil (#4669)
+// ---------------------------------------------------------------------------
+//
+// Dois leitores do MESMO `custom_fields`: o modelo, dentro do turno, e uma
+// pessoa, por token. A marca só pode apertar o primeiro — e o controle
+// positivo (fora do turno a chave VEM) é a metade que impede o conserto de
+// virar perda de dado para quem usa a API à mão.
+describe("crm_get_lead / crm_list_leads — só o campo marcado \"A IA pode ler\" chega ao turno (#4669)", () => {
+  const CONTATO = "c0000000-0000-4000-8000-0000000000aa";
+  const FUNIL: Record<string, unknown> = {
+    fields: [
+      { key: "documento", label: "Documento", type: "text", ia_pode_ler: true },
+      { key: "observacao_interna", label: "Observação interna", type: "text", ia_pode_ler: false },
+      // Campo antigo: a definição existe no funil e NÃO tem a marca.
+      { key: "condicao_de_saude", label: "Condição de saúde", type: "text" },
+    ],
+  };
+  const CUSTOM = {
+    documento: "cnh-digital.pdf",
+    observacao_interna: "cliente com proposta de outro fornecedor",
+    condicao_de_saude: "diabetes tipo 2",
+  };
+
+  function resolverComFunil(settings: Record<string, unknown>): Resolver {
+    const dasLeads = leadResolver([leadRow({ contact_id: CONTATO, custom_fields: CUSTOM })]);
+    return (q) => {
+      if (q.table === "crm_pipelines" && q.terminal === "maybeSingle") {
+        return { data: { settings }, error: null };
+      }
+      return dasLeads(q);
+    };
+  }
+
+  it("no turno, a chave desmarcada não vem", async () => {
+    const res = (await crmGetLead.handler(
+      { lead_id: leadRow({}).id as string },
+      makeCtx(resolverComFunil(FUNIL), { contatoDoTurno: CONTATO, role: "ai_operator" }),
+    )) as { lead: Record<string, unknown> };
+
+    const campos = res.lead.custom_fields as Record<string, unknown>;
+    expect(campos).toEqual({ documento: "cnh-digital.pdf" });
+    expect(campos).not.toHaveProperty("observacao_interna");
+    // O campo antigo, sem a marca, também não passa: ausência é desmarcado.
+    expect(campos).not.toHaveProperty("condicao_de_saude");
+  });
+
+  it("fora do turno (token de pessoa), a mesma chave VEM", async () => {
+    const res = (await crmGetLead.handler(
+      { lead_id: leadRow({}).id as string },
+      makeCtx(resolverComFunil(FUNIL)),
+    )) as { lead: Record<string, unknown> };
+
+    // Controle positivo: sem `contatoDoTurno` quem lê é uma pessoa com a
+    // própria permissão, e a ficha volta inteira — byte a byte como antes.
+    expect(res.lead.custom_fields).toEqual(CUSTOM);
+  });
+
+  it("funil sem nenhum campo marcado devolve `custom_fields` vazio no turno, não a ficha", async () => {
+    const semMarca = {
+      fields: [
+        { key: "documento", label: "Documento", type: "text" },
+        { key: "observacao_interna", label: "Observação interna", type: "text", ia_pode_ler: false },
+      ],
+    };
+    const res = (await crmGetLead.handler(
+      { lead_id: leadRow({}).id as string },
+      makeCtx(resolverComFunil(semMarca), { contatoDoTurno: CONTATO, role: "ai_operator" }),
+    )) as { lead: Record<string, unknown> };
+
+    // `{}` e não `undefined`: o recorte foi aplicado e o modelo recebe "nada
+    // liberado" — sem a chave, o consumidor não saberia distinguir de uma
+    // ficha que nunca teve campo personalizado.
+    expect(res.lead.custom_fields).toEqual({});
+    // O resto do lead continua no payload: o filtro é do campo, não do negócio.
+    expect(res.lead.title).toBe("Pedido #1");
+  });
+
+  // A lista é o mesmo `custom_fields` no mesmo turno: recortar só o get deixava
+  // o modelo ler pela lista a chave que o funil desmarcou.
+  it("crm_list_leads no turno: a chave desmarcada não vem", async () => {
+    const res = (await crmListLeads.handler(
+      { limit: 20 } as Parameters<typeof crmListLeads.handler>[0],
+      makeCtx(resolverComFunil(FUNIL), { contatoDoTurno: CONTATO, role: "ai_operator" }),
+    )) as { leads: Array<Record<string, unknown>> };
+
+    expect(res.leads).toHaveLength(1);
+    expect(res.leads[0]?.custom_fields).toEqual({ documento: "cnh-digital.pdf" });
+  });
+
+  it("crm_list_leads fora do turno: a ficha volta inteira", async () => {
+    const res = (await crmListLeads.handler(
+      { limit: 20 } as Parameters<typeof crmListLeads.handler>[0],
+      makeCtx(resolverComFunil(FUNIL)),
+    )) as { leads: Array<Record<string, unknown>> };
+
+    expect(res.leads[0]?.custom_fields).toEqual(CUSTOM);
   });
 });

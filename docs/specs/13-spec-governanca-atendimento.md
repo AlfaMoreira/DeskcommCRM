@@ -83,7 +83,11 @@ create table if not exists conversation_assignment_events (
 create index if not exists idx_cae_conversation
   on conversation_assignment_events (conversation_id, created_at desc);
 
--- RLS: tenant org via fn_user_org_ids() (SELECT + INSERT).
+-- RLS de SELECT: escopo da conversa (cae_select, migrations 0173 e 9795).
+-- INSERT: NÃO existe policy nem GRANT para authenticated desde a 0279 — a linha
+--   é escrita por dentro de fn_conversation_assign, que é security definer. Um
+--   INSERT forjado pelo PostgREST fazia o histórico dizer que alguém assumiu o
+--   atendimento que ninguém assumiu.
 -- Append-only: sem policy de UPDATE/DELETE (mesma família de api_audit_log).
 ```
 
@@ -247,7 +251,8 @@ Notas:
    de G5-01/G5-04. As demais chaves de `settings` (perfil da org etc.) ficam
    admin-only (derivado: sem decisão explícita do dono, conservador — manager
    gerencia a operação de atendimento, não a configuração geral da org).
-6. Baseline já aplica `api_tokens_admin_only` (baseline.sql:3289) — manter.
+6. `api_tokens` é escrita só pelo servidor: as rotas conferem `admin` e gravam pelo cliente de
+   serviço; a sessão do `admin` lê as colunas que a tela mostra (migration 9794).
 7. Manager lê a lista de membros para o painel de atendentes (G5-04); gestão de
    papéis (PATCH role) é admin-only (G2-02, "último admin não rebaixa").
 8. Hoje o baseline restringe select de `api_audit_log` a admin
@@ -299,8 +304,8 @@ contacts operacionais etc.) não são "config" e ficam fora do alvo desta fase.
 | **crm_pipelines** | `tenant_isolation_crm_pipelines_all` (ALL) | **qualquer membro** | **sim** | **sim (pipelines config)** | **migration 0030: write manager+** |
 | **crm_stages** | `tenant_isolation_crm_stages_all` (ALL) | **qualquer membro** | **sim** | **sim (config de pipeline, nota 4)** | **migration 0030: write manager+** |
 | **conversations** | `conversations_tenant_isolation_all` (ALL) | **qualquer membro (incl. viewer)** | **sim** | não é config, mas viewer é read-only (nota 1) | **migration 0030: write agent+; SELECT intocado (escopo own é G4-01)** |
-| messages | `messages_tenant_isolation_all` (ALL) | qualquer membro | sim | não (operacional; escopo segue conversations) | G4-01 |
-| contacts | `tenant_isolation_contacts_all` (ALL) | qualquer membro | sim | não (agent tem org:write, nota 3; viewer-write fica pra G4 junto do escopo) | G4 |
+| messages | `messages_insert/update/delete` + `papel_minimo_*` | agent (texto: só quem escreveu; mídia e autoria: servidor) | não | não (operacional; escopo segue conversations) | **migration 9788** |
+| contacts | `tenant_isolation_contacts_write/insert/delete` + `papel_minimo_*` | agent | não | não (agent tem org:write, nota 3) | **migration 9788** |
 | crm_leads / crm_lead_activities / crm_lead_links | `tenant_isolation_*` (ALL) | qualquer membro | sim | não (operacional; escopo own é G4-01) | G4-01 |
 | channel_sessions, ai_*, orders, nuvemshop_products, idempotency_keys, warmup, storage_redaction_queue | `*_tenant_isolation_*` (ALL) | qualquer membro | sim | não classificado na matriz §4 | fora do escopo G2-03 |
 | api_audit_log | `audit_log_insert_tenant_member` (insert-only, append) | qualquer membro | por design | — | manter (select manager é read, não write) |
@@ -330,6 +335,10 @@ a migration `20260716120000_0030_config_rls_role_policies.sql` aplica
 - Mecânica: evento `conversation.routing_requested` no `event_log`; worker
   consome com claim + dedup (at-least-once seguro: conversa que já tem dono nunca
   é reatribuída pelo replay).
+- Fila maior que o lote ⇒ a rodada divide as vagas entre pedidos recentes, mais
+  antigos e vencidos há mais tempo (`lib/routing/fila-da-rodada.ts`); se cabe no
+  lote, vale a ordem de chegada. A rodada para de reclamar pedidos quando acaba
+  o seu tempo (`ORCAMENTO_DA_RODADA_MS`), e o resto fica para a seguinte.
 - Sem elegível ⇒ fila (visível, com posição) + re-agenda com backoff.
 - **Notificação e Central** (reconciliação 2026-09): a atribuição continua
   aparecendo ao novo dono pelo par **unread badge + realtime**:
@@ -348,7 +357,11 @@ a migration `20260716120000_0030_config_rls_role_policies.sql` aplica
   menu oculto ou de uma preferência de interface.
 - **Fila com posição/espera** (G5-03): a visão Fila (`assigned_to=unassigned`)
   ordena por `last_inbound_at` ASC (quem espera há mais tempo primeiro); posição =
-  índice na lista ordenada; "aguardando há X" derivado de `last_inbound_at`. A
+  índice na lista ordenada; "aguardando há X" derivado de `last_inbound_at`. **A
+  hora no canto da linha, na Fila, é a MESMA** (`last_inbound_at`): a coluna de
+  horas tem de ler na ordem da lista, e `last_message_at` anda quando o atendente
+  responde — faria os números saírem fora de ordem numa lista que está certa (é
+  o relato da #464). Nas demais visões vale a régua delas, a atividade recente. A
   contagem da fila casa com `counts.unassigned` (mesmo predicado: sem dono +
   status `open`).
 
@@ -369,7 +382,13 @@ como escopo/role a afetam. Implementação: `fn_attendant_metrics()` (SQL
 - **Janela temporal**: intervalo **semiaberto** `[from, to)` (inclui `from`,
   exclui `to`), dois query params ISO-8601 UTC. Default = últimos 30 dias
   (`to = now()`, `from = now() - 30d`). Cada métrica declara sobre QUAL coluna a
-  janela incide (não é a mesma para todas).
+  janela incide (não é a mesma para todas). Em **Desempenho**, a mesma janela
+  vale para atendentes, ganhos por período, perdas, canais e medidas de atrito
+  do período. Um período personalizado inclui as duas datas escolhidas no fuso
+  da organização, até 90 dias civis. O funil aberto e as demandas abertas são
+  fotografias atuais; meta mensal e previsão mantêm seus próprios recortes.
+  O CSV usa os instantes retornados pelo quadro de atendentes e nomeia as datas
+  civis incluídas.
 - **Escopo/role (o gate é a própria RLS, não uma checagem paralela)**: a agregação
   roda com o **client user-scoped** (cookie session) — a RLS de `crm_leads`
   (migration 0036, `fn_can_view_lead`) e `conversations` (migration 0035,
@@ -558,3 +577,50 @@ de governança implementado lá além das próprias specs — nada a anotar.
 ### B.3 — Contagem
 
 implementado: **9** · parcial: **5** · ausente: **6** (dos quais 1 sem feature G* → INB-01 na inbox).
+
+## Turno autônomo após tomada humana (migrations 0594 e 0615)
+
+Assumir ou transferir a conversa invalida, na transação do evento de atribuição,
+os jobs `inbound_turn`/`case_reply_turn` pendentes ou em execução daquela conversa e organização. O lease original é
+revogado; devolver ao automático não revive o trabalho antigo. A atribuição por
+roteamento e o handoff intencional do próprio agente não têm essa semântica.
+
+A fronteira de execução verifica o lease antes de efeitos e novamente após
+consultas assíncronas nos caminhos de reserva, alteração de card e envio.
+`approved_reply`, `transactional_delivery` e `operator_turn` seguem suas próprias
+autoridades. O follow-up em execução recebe no `event_log` um fato terminal de
+revogação com seu job e conversa, na mesma transação de Assumir. A guarda de
+lease (inclusive o envio inline) lê esse fato; devolver não o remove. A
+`fn_autonomous_turn_revoked`, exclusiva do servidor, mantém o predicado único por
+organização, job, conversa, tipo, entidade e estado concluído. A
+`fn_followup_claim_current` continua validando o lease no worker, no envio inline
+e na aplicação do passo; a nova função não substitui essa conferência.
+
+O worker
+encerra somente o turno e registra `turn_discarded` na mesma transação, sob sua
+autoridade interna, para que retomar uma inscrição pausada não pareça worker
+morto. A política pause/cancel/allow e os follow-ups futuros continuam próprios
+do fluxo; Assumir não altera o estado da inscrição. Se o lease já mudou antes de
+persistir o descarte, o worker não mexe no ciclo novo nem inventa `turn_discarded`:
+registra `followup_stale_discard_lease_changed` com identificadores operacionais,
+sem conteúdo de contato. Expiração pelo reaper continua sendo um caminho próprio.
+
+A disposição final do catch de `agent-worker/main.ts` usa
+`dispor-job-apos-falha.ts`; sua cobertura importa esse mesmo módulo, sem iniciar
+loops de produção. A migração 0615 é forward-fix, preservando a 0594 aplicada.
+
+O gatilho e a revalidação não desfazem efeito já concluído nem retiram mensagem
+já entregue ao transporte. Não há transação mantida durante HTTP: uma tomada
+que ocorrer entre a última conferência e o início do efeito ainda pode encontrar
+aquela operação em andamento.
+
+Prova: `tests/invariants/assumir-interrompe-turno.test.ts` e
+`tests/invariants/revogacao-canonica-e-descarte-worker.test.ts` no baseline PostgreSQL;
+`tests/unit/dispor-job-apos-falha.test.ts` e `lib/followup/enviar-texto-fixo.test.ts`
+para a disposição real e o envio inline;
+`tests/unit/assumir-interrompe-turno.test.ts`,
+`tests/unit/pessoa-marca-fora-da-grade.test.ts` e
+`tests/unit/envio-por-bolha-confere-uma-vez.test.ts` para a fronteira e os handlers.
+A spec já existente `tests/e2e/inbox-quem-manda.spec.ts` acrescenta a prova de
+revogação no clique Assumir e persistência após Devolver. Modelo real e transporte
+externo são medições separadas.

@@ -6,9 +6,12 @@ import { useT } from "@/hooks/i18n/useT";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+import { Field } from "@/components/ui/field";
+import { Radio } from "@/components/ui/checkbox";
+import { OnboardingActions } from "../_components/OnboardingActions";
 import { Textarea } from "@/components/ui/textarea";
 import { createDefaultAgent, skipAi } from "@/app/actions/onboarding/createDefaultAgent";
+import type { EstadoDoItem, ItemDaColuna, OndeLigar } from "@/lib/ai/guardrails/lista-de-conferencia";
 import type { PromptTemplate } from "@/lib/schemas/onboarding";
 import { cn } from "@/lib/utils";
 import { PROVEDOR_POR_ID } from "@/lib/ai/pontos/provedores";
@@ -49,7 +52,49 @@ interface Props {
   /** O que ele já sabe fazer, em linguagem de dono de negócio. */
   capacidades: string[];
   /** O que ele nunca faz — as conferências antes de cada mensagem sair. */
-  conferencias: string[];
+  conferencias: ItemDaColuna[];
+}
+
+/**
+ * O SELO DO ITEM — o estado REAL da camada nesta organização (#1041).
+ *
+ * A coluna nasceu prometendo todas as conferências do mesmo jeito, e quatro
+ * delas dependem de um interruptor que uma organização nova não ligou:
+ * `clinical_claim` e `commercial_restriction` nascem desligadas, a promessa
+ * semântica só liga com `PROMISE_SEMANTIC_ENABLED=true`, e a conferência de
+ * fato depende da tarefa do Jev. Sem o selo, a tela prometia proteção que o
+ * motor não executa.
+ *
+ * O caminho é o da tela onde o interruptor mora, e são DOIS lugares: as três do
+ * painel ficam em "Confere antes de enviar", dentro do agente; a de fato, no
+ * cartão do Jev, em Provedores de IA. A nota antiga mandava tudo para
+ * "configuração do agente", que não é onde a quarta está.
+ *
+ * `data-estado` carrega o estado para o teste e para quem lê a tela pelo DOM;
+ * o selo visível existe só onde há o que dizer ("sempre" é o silêncio das que
+ * rodam sem escolha de ninguém).
+ */
+function SeloDoItem({ estado, ondeLigar }: { estado: EstadoDoItem | null; ondeLigar: OndeLigar | null }) {
+  const t = useT();
+  if (estado === null) return null;
+  if (estado === "so_anota") {
+    return (
+      <span className="ml-1">
+        — {t("ligada, mas só anota: ainda não barra nenhuma mensagem")}
+      </span>
+    );
+  }
+  if (estado === "ligada") {
+    return <span className="ml-1">— {t("ligada nesta organização")}</span>;
+  }
+  const caminho =
+    ondeLigar === "jev" ? t("IA › Provedores de IA › cartão do Jev") : t("IA › Agentes › Confere antes de enviar");
+  return (
+    <span className="ml-1">
+      — {t("desligada nesta organização — ligue em")}{" "}
+      <span className="font-medium">{caminho}</span>
+    </span>
+  );
 }
 
 export function SetupAiForm({ capacidades, conferencias }: Props) {
@@ -60,6 +105,8 @@ export function SetupAiForm({ capacidades, conferencias }: Props) {
   const [naoPublicado, setNaoPublicado] = useState<string | null>(null);
   const [causa, setCausa] = useState<"canal" | "modelo" | "chave" | null>(null);
   const [provedor, setProvedor] = useState<string | null>(null);
+  // Provedor cuja chave a pessoa JÁ colou e que o provedor ainda não confirmou.
+  const [chaveEmVerificacao, setChaveEmVerificacao] = useState<string | null>(null);
   const [motivoDoModelo, setMotivoDoModelo] = useState<
     "catalogo_vazio" | "nenhum_com_ferramentas" | null
   >(null);
@@ -74,6 +121,7 @@ export function SetupAiForm({ capacidades, conferencias }: Props) {
           setNaoPublicado(null);
           setCausa(null);
           setProvedor(null);
+          setChaveEmVerificacao(null);
           setMotivoDoModelo(null);
           setRegrasNaoSalvas(null);
           const res = await createDefaultAgent(formData);
@@ -87,6 +135,9 @@ export function SetupAiForm({ capacidades, conferencias }: Props) {
           if (res?.publish_blocked_by === "chave") {
             setCausa("chave");
             setProvedor(res.provider ?? null);
+            // A chave colada (e ainda não confirmada) tem provedor PRÓPRIO: sem
+            // isto a tela pediria de novo uma chave que a pessoa já colou.
+            setChaveEmVerificacao(res.chave_em_verificacao ?? null);
             toast.warning(t("Atendente criado, mas ainda não está no ar."));
             return;
           }
@@ -105,9 +156,11 @@ export function SetupAiForm({ capacidades, conferencias }: Props) {
         });
       }}
     >
-      <div className="space-y-5 rounded-lg border bg-background p-6">
-        <div className="space-y-2">
-          <Label htmlFor="name">{t("Como ele vai se chamar")}</Label>
+      <div className="space-y-5 rounded-lg border bg-surface p-6">
+        <Field
+          label={t("Como ele vai se chamar")}
+          description={t("É o nome que aparece para o seu time. O cliente vê só a conversa.")}
+        >
           <Input
             id="name"
             name="name"
@@ -117,10 +170,7 @@ export function SetupAiForm({ capacidades, conferencias }: Props) {
             maxLength={80}
             required
           />
-          <p className="text-xs text-muted-foreground">
-            {t("É o nome que aparece para o seu time. O cliente vê só a conversa.")}
-          </p>
-        </div>
+        </Field>
 
         <fieldset className="space-y-2">
           <legend className="text-sm font-medium">{t("O jeito dele falar")}</legend>
@@ -130,16 +180,15 @@ export function SetupAiForm({ capacidades, conferencias }: Props) {
                 key={j.id}
                 className={cn(
                   "flex cursor-pointer items-start gap-3 rounded-md border p-3 transition-colors",
-                  jeito === j.id ? "border-primary bg-primary/5" : "hover:bg-muted/40",
+                  jeito === j.id ? "border-accent bg-accent-soft" : "border-border hover:bg-surface-elevated",
                 )}
               >
-                <input
-                  type="radio"
+                <Radio
                   name="prompt_template"
                   value={j.id}
                   checked={jeito === j.id}
                   onChange={() => setJeito(j.id)}
-                  className="mt-1"
+                  className="mt-0.5"
                 />
                 <span>
                   <span className="block text-sm font-medium">{t(j.titulo)}</span>
@@ -150,8 +199,12 @@ export function SetupAiForm({ capacidades, conferencias }: Props) {
           </div>
         </fieldset>
 
-        <div className="space-y-2">
-          <Label htmlFor="regras_da_casa">{t("As regras da casa (opcional)")}</Label>
+        <Field
+          label={t("As regras da casa (opcional)")}
+          description={t(
+              "O que vale para qualquer atendimento aqui. Pode deixar em branco agora e escrever depois — ele aprende com você ao longo do tempo.",
+            )}
+        >
           <Textarea
             id="regras_da_casa"
             name="regras_da_casa"
@@ -165,12 +218,7 @@ export function SetupAiForm({ capacidades, conferencias }: Props) {
               t("Sempre chame o cliente pelo primeiro nome.")
             }
           />
-          <p className="text-xs text-muted-foreground">
-            {t(
-              "O que vale para qualquer atendimento aqui. Pode deixar em branco agora e escrever depois — ele aprende com você ao longo do tempo.",
-            )}
-          </p>
-        </div>
+        </Field>
       </div>
 
       {/*
@@ -180,23 +228,26 @@ export function SetupAiForm({ capacidades, conferencias }: Props) {
         exatamente essa.
       */}
       <div className="grid gap-3 sm:grid-cols-2">
-        <section className="rounded-lg border bg-background p-4">
-          <h3 className="text-sm font-medium">{t("Ele já vem sabendo")}</h3>
+        <section className="rounded-lg border bg-surface p-6">
+          <h3 className="text-sm font-medium">{t("O que ele já sabe fazer")}</h3>
           <ul className="mt-2 space-y-1 text-xs text-muted-foreground">
             {capacidades.map((c) => (
               <li key={c}>· {c}</li>
             ))}
           </ul>
         </section>
-        <section className="rounded-lg border bg-background p-4">
-          <h3 className="text-sm font-medium">{t("E nunca vai fazer")}</h3>
+        <section className="rounded-lg border bg-surface p-6">
+          <h3 className="text-sm font-medium">{t("O que ele nunca faz")}</h3>
           <ul className="mt-2 space-y-1 text-xs text-muted-foreground">
             {conferencias.map((c) => (
-              <li key={c}>· {c}</li>
+              <li key={c.nome} data-estado={c.estado ?? "sempre"}>
+                · {c.frase}
+                <SeloDoItem estado={c.estado} ondeLigar={c.ondeLigar} />
+              </li>
             ))}
           </ul>
           <p className="mt-2 text-xs text-muted-foreground">
-            {t("Essas conferências acontecem antes de cada mensagem sair, e não têm interruptor.")}
+            {t("Essas conferências rodam antes de cada mensagem sair. As que dependem de um interruptor aparecem com o estado desta empresa e o caminho para ligar; as demais rodam sempre.")}
           </p>
         </section>
       </div>
@@ -226,11 +277,21 @@ export function SetupAiForm({ capacidades, conferencias }: Props) {
             {t("Seu atendente foi criado, mas ficou como")} <strong>{t("rascunho")}</strong>{" "}
             {t("— ele ainda não tem com o que pensar.")}
           </p>
-          <p className="text-sm">
-            {t("Não achei chave de")} {provedorLegivel(provedor, t)}{" "}
-            {t("nem cadastrada aqui, nem vinda da instalação. Cole a chave no campo acima («o cérebro dele») e crie o atendente de novo — ou cadastre em")}{" "}
-            <strong>{t("IA › Credenciais")}</strong>.
-          </p>
+          {chaveEmVerificacao ? (
+            // A chave EXISTE, está gravada, e o que falta é o provedor confirmar.
+            // Dizer "não achei chave" aqui é falso — e manda a pessoa colar de
+            // novo o que ela acabou de colar (#1007).
+            <p className="text-sm">
+              {t("A chave que você colou ainda não foi confirmada pelo provedor.")}{" "}
+              {t("Assim que ela for confirmada, publique de novo — não precisa colar outra.")}
+            </p>
+          ) : (
+            <p className="text-sm">
+              {t("Não achei chave")} {provedorLegivel(provedor, t)}{" "}
+              {t("nem cadastrada aqui, nem vinda da instalação. Cole a chave no campo acima («o cérebro dele») e crie o atendente de novo — ou cadastre em")}{" "}
+              <strong>{t("IA › Credenciais")}</strong>.
+            </p>
+          )}
           {/*
             ⚠️ SEM ESTA SAÍDA O PASSO É UM BECO. O aviso irmão (o de modelo) já
             oferecia seguir, e este nasceu sem — quem instala sem chave nenhuma
@@ -332,8 +393,9 @@ export function SetupAiForm({ capacidades, conferencias }: Props) {
         </div>
       )}
 
-      <div className="flex flex-wrap justify-between gap-2">
-        <Button
+      <OnboardingActions
+        secondary={
+          <Button
           type="button"
           variant="ghost"
           disabled={pending}
@@ -341,10 +403,12 @@ export function SetupAiForm({ capacidades, conferencias }: Props) {
         >
           {t("Pular")}
         </Button>
+        }
+      >
         <Button type="submit" disabled={pending}>
           {pending ? t("Criando...") : t("Criar e continuar")}
         </Button>
-      </div>
+      </OnboardingActions>
     </form>
   );
 }

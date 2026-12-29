@@ -33,10 +33,14 @@ import {
   resolveCaseFromHuman,
   markAwaitingLead,
   escalateCase,
-  buildCaseSummary,
 } from "@/lib/agent-engine/agent/human-cases";
 import { performHumanHandoff } from "@/lib/agent-engine/agent/human-handoff";
 import { avisarLeadDoCrm } from "@/lib/ai/handoff/aviso-ao-lead";
+import {
+  checkpointDoBanco,
+  montarBriefingDaPassagem,
+  type CheckpointParaBriefing,
+} from "@/lib/escalacao/briefing-da-passagem";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { getRequestPool } from "@/lib/agent-engine/db/request-pool";
 import { createLogger } from "@/lib/agent-engine/obs/logger";
@@ -45,6 +49,9 @@ import { audit } from "@/lib/audit";
 import { ok, fail } from "@/lib/api/wrappers";
 import { requireRole } from "@/lib/auth/require-role";
 import { traduzir } from "@/lib/i18n/dicionario";
+import { casoForaDoAlcance } from "@/lib/inbox/conversa-ao-alcance";
+import { createClient } from "@/lib/supabase/server";
+import { idiomaDaOrganizacao } from "@/lib/prospecting/idioma";
 
 export const dynamic = "force-dynamic";
 
@@ -101,6 +108,15 @@ export async function POST(req: NextRequest, { params }: RouteParams): Promise<R
   }
   const { action, body } = parsed.data;
 
+  // O pool não passa pela RLS: quem decide se a pessoa alcança o caso é a sessão dela.
+  const foraDoAlcance = await casoForaDoAlcance(
+    await createClient(),
+    { organizationId: org.orgId, actor: { type: "user", id: user.id } },
+    caseId,
+    { requestId, t },
+  );
+  if (foraDoAlcance) return foraDoAlcance;
+
   let pool;
   try {
     pool = getRequestPool();
@@ -145,6 +161,12 @@ export async function POST(req: NextRequest, { params }: RouteParams): Promise<R
       conversationId,
       contactId,
       reason: body,
+      // #5793 — a passagem pelo botão do caso NÃO é isenta da guarda 3: como
+      // qualquer origem, só avisa se o cliente estiver esperando resposta E a
+      // última mensagem dele tiver menos de 24 h. Esta origem continua valendo
+      // para a guarda 4 (a hora da organização); a passagem em si acontece
+      // normalmente, com aviso ou sem.
+      origem: "caso_escalado",
       serviceBoundary: boundary!,
     });
 
@@ -153,12 +175,34 @@ export async function POST(req: NextRequest, { params }: RouteParams): Promise<R
     // entra na transação abaixo. Se ele falhar, o caso continua `awaiting_human`
     // e a retentativa se cura sozinha; na ordem inversa sobraria um caso
     // `escalated` que nunca chegou a humano nenhum — e sem volta pela API.
+    // O contexto de quem assume era SÓ o caso — título, resumo e bloqueio. A
+    // spec 15 já mandava levar o resumo do checkpoint da conversa junto, e o
+    // código nunca o fez: quem recebia a passagem de um caso escalado não via
+    // nada do que a IA tinha conversado com o cliente antes de travar.
+    const briefing = montarBriefingDaPassagem({
+      checkpoint: await checkpointDaConversa(pool, org.orgId, contactId),
+      motivo: { codigo: "caso_escalado", texto: body },
+      caso: {
+        titulo: caseRow.title,
+        summary: caseRow.summary,
+        blocker: caseRow.blocker,
+        razaoHumana: body,
+      },
+      // O resumo é gravado e a tela o mostra como veio: idioma da organização.
+      idioma: await idiomaDaOrganizacao(pool, org.orgId),
+    });
     await performHumanHandoff(
       pool,
       { tenantId: org.orgId, leadId: contactId, conversationId },
       {
         reason: body,
-        conversationSummary: buildCaseSummary(caseRow),
+        conversationSummary: briefing.body,
+        passagem: {
+          origem: "caso_escalado",
+          motivoCodigo: "caso_escalado",
+          briefing,
+          casoId: caseId,
+        },
         avisoAoLead: aviso,
         log: createLogger(),
       },
@@ -188,6 +232,10 @@ export async function POST(req: NextRequest, { params }: RouteParams): Promise<R
     // caso fora de `awaiting_human` e sem job — o lead nunca seria avisado e a
     // API passaria a responder 409, sem caminho de recuperação.
     const client = await pool.connect();
+    // #2506: consulta que estoura o query_timeout rejeita sem destruir o socket
+    // (pg 8.23). Liberado com release() sem erro, este cliente volta ao pool com a
+    // transação antiga aberta e é reemprestado nela. O finally lê desta marcação.
+    let erroNaTransacao: Error | undefined;
     let transitioned: boolean;
     try {
       await client.query("begin");
@@ -206,10 +254,11 @@ export async function POST(req: NextRequest, { params }: RouteParams): Promise<R
         await client.query("rollback");
       }
     } catch (err) {
+      erroNaTransacao = err instanceof Error ? err : new Error(String(err));
       await client.query("rollback");
       throw err;
     } finally {
-      client.release();
+      client.release(erroNaTransacao);
     }
     if (!transitioned) {
       return fail("invalid_state", t("Este caso já foi respondido por outra pessoa."), 409, {
@@ -229,4 +278,30 @@ export async function POST(req: NextRequest, { params }: RouteParams): Promise<R
   });
 
   return ok({ status: NEW_STATUS[action] }, { requestId });
+}
+
+/**
+ * O checkpoint durável da conversa, para a montagem do briefing.
+ *
+ * Lido por `pg` porque a rota já tem o pool aberto (o handoff usa o mesmo).
+ * Nunca lança: contexto a menos é pior, contexto nenhum é o estado de hoje —
+ * mas uma passagem que não acontece porque um `select` falhou é inaceitável.
+ */
+async function checkpointDaConversa(
+  pool: ReturnType<typeof getRequestPool>,
+  organizationId: string,
+  contactId: string,
+): Promise<CheckpointParaBriefing | null> {
+  try {
+    const { rows } = await pool.query(
+      `select commitments, objections, next_action, rolling_summary, declaracao
+         from lead_checkpoints
+        where organization_id = $1 and contact_id = $2
+        order by seq desc limit 1`,
+      [organizationId, contactId],
+    );
+    return checkpointDoBanco(rows[0] ?? null);
+  } catch {
+    return null;
+  }
 }

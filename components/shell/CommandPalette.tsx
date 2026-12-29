@@ -1,30 +1,59 @@
 "use client";
-import { useMemo, useState } from "react";
-import { useRouter } from "next/navigation";
+import { useMemo } from "react";
 
-import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { useAuth } from "@/hooks/auth/AuthProvider";
 import { useT } from "@/hooks/i18n/useT";
-import { MagnifyingGlass } from "@/lib/ui/icons";
-import { NAV_GROUPS, searchable, type NavDestination } from "@/lib/navigation/registry";
-import { cn } from "@/lib/utils";
+import { useAgentsList } from "@/hooks/ai/useAgents";
+import { useFollowupFlows } from "@/hooks/followup/useFollowupFlows";
+import { usePipelinesDaPaleta } from "@/hooks/pipelines/usePipelinesDaPaleta";
+import { roleAtLeast } from "@/lib/auth/types";
+import { GRUPO_DOS_MODULOS, NAV_GROUPS, searchable } from "@/lib/navigation/registry";
+import {
+  GRUPOS_DE_ITENS_DA_BUSCA,
+  itensDaBusca,
+  type GrupoDeItensDaBusca,
+} from "@/lib/navigation/itens-da-paleta";
+import { FlowArrow, Funnel, PuzzlePiece, Robot } from "@/lib/ui/icons";
+import { PaletaDeDestinos, type DestinoDaPaleta } from "@/components/shell/PaletaDeDestinos";
+import { usePainelDoModulo } from "@/components/modulo/PainelDoModulo";
 
 /**
- * Paleta de navegação (⌘K).
+ * Paleta de busca do topo (⌘K) do APP DO TENANT.
  *
- * Sem `cmdk`: o projeto já tem Dialog e Input, e uma lista filtrada com setas e
- * Enter são poucas linhas. Uma dependência a mais para isso seria peso sem ganho.
+ * A UI, o filtro e o teclado moram em `PaletaDeDestinos` desde que o painel do
+ * administrador passou a precisar da mesma busca. O que sobra aqui é a FONTE
+ * deste lado:
  *
- * v1 busca só NAVEGAÇÃO — os destinos do registro. Contato, conversa e lead têm
- * outra fonte de dados e são outra feature.
+ *   - `searchable(...)`, que filtra o registro de `lib/navigation/registry.ts`
+ *     pelo que este usuário/empresa pode ver;
+ *   - os ITENS das três listas que a comunidade não achava (#4593): funis,
+ *     fluxos de follow-up e agentes de IA, montados por
+ *     `lib/navigation/itens-da-paleta.ts`.
+ *
+ * ─── Por que os itens passaram a entrar ────────────────────────────────────
+ *
+ * A v1 buscava só NAVEGAÇÃO, e o texto estava escrito aqui. Na prática, quem
+ * tinha treze fluxos de retomada digitava o nome do fluxo, via «nenhum
+ * resultado» e concluía que a busca do sistema não funcionava — o destino
+ * existia, o item não.
+ *
+ * ─── Quem vê o quê ────────────────────────────────────────────────────────
+ *
+ * Cada fonte só é consultada quando a TELA dela está entre os destinos visíveis
+ * (é o mesmo `searchable` que decide o menu) e quando a rota aceita o papel:
+ *
+ *   - fluxos e agentes: rota autenticada, recorte por RLS;
+ *   - funis: `GET /api/v1/pipelines` exige `manager` — para `agent`/`viewer` a
+ *     consulta nem sai, e o grupo não aparece. Ver a nota no hook.
+ *
+ * As leituras só acontecem com a paleta ABERTA (`enabled`): a casca monta esta
+ * paleta em toda página, e três listas por navegação seria caro por nada.
  */
-
-/** Sem acento e sem caixa: ninguém digita "orçamento" com cedilha às pressas. */
-function normalizar(texto: string): string {
-  return texto.normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
-}
-
-const ROTULO_GRUPO = new Map(NAV_GROUPS.map((g) => [g.id, g.label]));
+const ICONE_DO_GRUPO: Record<GrupoDeItensDaBusca, typeof Funnel> = {
+  funis: Funnel,
+  followups: FlowArrow,
+  agentes: Robot,
+};
 
 export function CommandPalette({
   open,
@@ -34,25 +63,7 @@ export function CommandPalette({
   onOpenChange: (open: boolean) => void;
 }) {
   const t = useT();
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="top-[15%] max-w-xl translate-y-0 gap-0 p-0">
-        <DialogTitle className="sr-only">{t("Buscar telas")}</DialogTitle>
-        {/* O miolo é um componente à parte porque o Radix o DESMONTA ao fechar:
-            busca e destaque nascem zerados na próxima abertura por construção,
-            sem um efeito de reset para manter em sincronia. */}
-        <Resultados aoEscolher={() => onOpenChange(false)} />
-      </DialogContent>
-    </Dialog>
-  );
-}
-
-function Resultados({ aoEscolher }: { aoEscolher: () => void }) {
-  const t = useT();
-  const router = useRouter();
   const { user, activeOrg } = useAuth();
-  const [busca, setBusca] = useState("");
-  const [destacado, setDestacado] = useState(0);
 
   const visiveis = useMemo(
     () =>
@@ -60,111 +71,84 @@ function Resultados({ aoEscolher }: { aoEscolher: () => void }) {
         user.is_platform_admin && !user.support,
         activeOrg?.role ?? null,
         activeOrg?.interface_settings,
+        activeOrg?.modulos_ligados ?? [],
+        activeOrg?.capacidades_ligadas ?? [],
+        activeOrg?.modulos_conectados ?? [],
       ),
-    [user.is_platform_admin, user.support, activeOrg?.role, activeOrg?.interface_settings],
+    [
+      user.is_platform_admin,
+      user.support,
+      activeOrg?.role,
+      activeOrg?.interface_settings,
+      activeOrg?.modulos_ligados,
+      activeOrg?.capacidades_ligadas,
+      activeOrg?.modulos_conectados,
+    ],
   );
 
-  const resultados = useMemo(() => {
-    const termo = normalizar(busca.trim());
-    // Sem termo, abre no trabalho do dia em vez de uma tela vazia que não
-    // ensina nada sobre o que dá para procurar aqui.
-    if (!termo) {
-      const daily = visiveis.filter((d) => d.group === "atendimento");
-      return daily.length ? daily : visiveis.slice(0, 8);
-    }
-    return visiveis.filter((d) => normalizar(`${d.label} ${d.description}`).includes(termo));
-  }, [busca, visiveis]);
+  // "Abrir ao lado: <módulo>": um item por módulo conectado, no grupo gerado. Escolher abre o painel
+  // lateral (em tela estreita o painel leva à rota do módulo). O `href` é só identidade na lista.
+  const { modulos, abrir } = usePainelDoModulo();
+  const rotuloAoLado = t("Abrir ao lado");
 
-  function navegar(destino: NavDestination) {
-    aoEscolher();
-    router.push(destino.href);
-  }
+  const { podeVerFunis, podeVerFluxos, podeVerAgentes } = useMemo(
+    () => ({
+      podeVerFunis: visiveis.some((d) => d.href === "/app/kanban"),
+      podeVerFluxos: visiveis.some((d) => d.href === "/app/ai/followups"),
+      podeVerAgentes: visiveis.some((d) => d.href === "/app/ai/agents"),
+    }),
+    [visiveis],
+  );
 
-  /**
-   * O destaque volta ao topo junto com a busca, no mesmo evento: mantê-lo
-   * apontaria para outro item depois que a lista muda, e o Enter navegaria
-   * para o lugar errado.
-   */
-  function aoDigitar(valor: string) {
-    setBusca(valor);
-    setDestacado(0);
-  }
+  const funis = usePipelinesDaPaleta(
+    open && podeVerFunis && roleAtLeast(activeOrg?.role ?? null, "manager"),
+  );
+  const fluxos = useFollowupFlows({ enabled: open && podeVerFluxos });
+  const agentes = useAgentsList({ enabled: open && podeVerAgentes });
 
-  function aoTeclar(e: React.KeyboardEvent) {
-    if (e.key === "ArrowDown") {
-      e.preventDefault();
-      setDestacado((i) => Math.min(i + 1, resultados.length - 1));
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setDestacado((i) => Math.max(i - 1, 0));
-    } else if (e.key === "Enter") {
-      e.preventDefault();
-      const alvo = resultados[destacado];
-      if (alvo) navegar(alvo);
-    }
-  }
+  const destinos = useMemo<DestinoDaPaleta[]>(() => {
+    const itens = itensDaBusca({
+      funis: funis.data ?? [],
+      fluxos: fluxos.data ?? [],
+      agentes: agentes.data ?? [],
+    });
+    return [
+      // Ferramenta externa em modo link abre fora do CRM: vira ação em nova aba
+      // em vez de `router.push` para um endereço absoluto.
+      ...visiveis.map((d) =>
+        d.externo
+          ? {
+              ...d,
+              acao: () => window.open(d.href, "_blank", "noopener,noreferrer"),
+            }
+          : d,
+      ),
+      ...itens.map((item) => ({ ...item, icon: ICONE_DO_GRUPO[item.group] })),
+      ...modulos.map((m) => ({
+        href: `painel-do-modulo:${m.slug}`,
+        label: `${rotuloAoLado}: ${m.titulo}`,
+        description: "Módulo conectado",
+        group: GRUPO_DOS_MODULOS.id,
+        icon: PuzzlePiece,
+        acao: () => abrir(m.slug),
+      })),
+    ];
+  }, [visiveis, funis.data, fluxos.data, agentes.data, modulos, abrir, rotuloAoLado]);
+
+  // O grupo "Módulos" é gerado: entra no fim da lista de categorias e só aparece com destino nele.
+  const grupos = useMemo(() => [...NAV_GROUPS, ...GRUPOS_DE_ITENS_DA_BUSCA, GRUPO_DOS_MODULOS], []);
 
   return (
-    <>
-      <div className="flex items-center gap-3 border-b px-4">
-        <MagnifyingGlass size={16} aria-hidden className="shrink-0 text-muted-foreground" />
-        <input
-          autoFocus
-          role="combobox"
-          aria-expanded
-          aria-controls="palette-resultados"
-          aria-activedescendant={resultados[destacado] ? `palette-${destacado}` : undefined}
-          value={busca}
-          onChange={(e) => aoDigitar(e.target.value)}
-          onKeyDown={aoTeclar}
-          placeholder={t("Buscar telas do sistema…")}
-          className="h-12 w-full bg-transparent text-sm outline-hidden placeholder:text-muted-foreground"
-        />
-      </div>
-
-      {resultados.length === 0 ? (
-        <p className="px-4 py-8 text-center text-sm text-muted-foreground">
-          {t("Nada encontrado para")} “{busca}”.
-        </p>
-      ) : (
-        <ul
-          id="palette-resultados"
-          role="listbox"
-          aria-label={t("Telas")}
-          className="max-h-80 overflow-y-auto p-2"
-        >
-          {resultados.map((d, i) => {
-            const Icon = d.icon;
-            const ativo = i === destacado;
-            return (
-              <li
-                key={d.href}
-                id={`palette-${i}`}
-                role="option"
-                aria-selected={ativo}
-                data-href={d.href}
-                onMouseEnter={() => setDestacado(i)}
-                onClick={() => navegar(d)}
-                className={cn(
-                  "flex cursor-pointer items-start gap-3 rounded-md px-3 py-2",
-                  ativo && "bg-accent text-accent-foreground",
-                )}
-              >
-                <Icon size={18} aria-hidden className="mt-0.5 shrink-0 text-muted-foreground" />
-                <div className="min-w-0">
-                  <div className="flex items-baseline gap-2">
-                    <span className="text-sm font-medium">{t(d.label)}</span>
-                    <span className="truncate text-[11px] tracking-wider text-muted-foreground uppercase">
-                      {t(ROTULO_GRUPO.get(d.group) ?? "")}
-                    </span>
-                  </div>
-                  <p className="truncate text-xs text-muted-foreground">{t(d.description)}</p>
-                </div>
-              </li>
-            );
-          })}
-        </ul>
+    <PaletaDeDestinos
+      open={open}
+      onOpenChange={onOpenChange}
+      destinos={destinos}
+      grupos={grupos}
+      titulo={t("Buscar no sistema")}
+      rotuloLista={t("Resultados")}
+      placeholder={t(
+        "Buscar telas, funis, fluxos e agentes (ex: kanban, prospecção, retomada, whatsapp)…",
       )}
-    </>
+    />
   );
 }

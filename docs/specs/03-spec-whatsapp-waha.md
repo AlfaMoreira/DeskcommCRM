@@ -91,7 +91,7 @@ services:
       - "127.0.0.1:3000:3000"   # bind localhost; Nginx faz TLS termination
     environment:
       # Auth (vide §2.2)
-      WAHA_API_KEY: ${WAHA_API_KEY_SHA512}
+      WAHA_API_KEY: "sha512:${WAHA_API_KEY_SHA512}"   # o prefixo diz ao WAHA que é hash
       WAHA_DASHBOARD_USERNAME: ${WAHA_DASHBOARD_USERNAME}
       WAHA_DASHBOARD_PASSWORD: ${WAHA_DASHBOARD_PASSWORD}
 
@@ -152,10 +152,10 @@ volumes:
 
 ### 2.2 Variáveis de ambiente
 
-A `WAHA_API_KEY` do servidor é o **hash SHA512 hex (lowercase) do plaintext**. O backend DeskcommCRM guarda **só** o plaintext em Vercel Encrypted Env Var; nunca a hash duplicada. Geração:
+A `WAHA_API_KEY` do servidor é o **hash SHA512 hex (lowercase) do plaintext**. O backend DeskcommCRM guarda **só** o plaintext no `.env` da instalação (modo 0600, como o `install.sh` o grava); nunca a hash duplicada. Geração:
 
 ```bash
-# Gerar plaintext seguro (nunca commitar; armazenar em 1Password/Vercel)
+# Gerar plaintext seguro (nunca commitar; guardar num gerenciador de senhas)
 PLAINTEXT=$(openssl rand -hex 32)
 echo "Plaintext (env do app): $PLAINTEXT"
 
@@ -167,7 +167,7 @@ echo -n "$PLAINTEXT" | sha512sum | awk '{print $1}'
 `.env.production.example` (não commitar valores reais):
 
 ```dotenv
-# === WAHA server (no host do WAHA, NÃO no Vercel) ===
+# === WAHA server (no host do WAHA, NÃO no `.env` do app) ===
 WAHA_API_KEY_SHA512=<sha512 hex do plaintext>
 WAHA_DASHBOARD_USERNAME=admin_deskcomm
 WAHA_DASHBOARD_PASSWORD=<senha forte gerada>
@@ -176,7 +176,7 @@ WAHA_S3_BUCKET=deskcomm-waha-media
 WAHA_S3_ACCESS_KEY_ID=<r2/s3 access key>
 WAHA_S3_SECRET_ACCESS_KEY=<r2/s3 secret>
 
-# === Backend Vercel (Encrypted Env) ===
+# === Backend DeskcommCRM (`.env` da instalação) ===
 WAHA_API_KEY=<plaintext — só aqui>
 WAHA_BASE_URL=https://waha.deskcomm.internal
 WAHA_WEBHOOK_PUBLIC_BASE_URL=https://api.deskcomm.com
@@ -233,8 +233,9 @@ server {
 
   client_max_body_size 64M;     # mídia até 50MB + overhead
 
-  # Allowlist do Vercel (egress IPs) — atualizar via cron
-  include /etc/nginx/conf.d/vercel-egress-allowlist.conf;
+  # Allowlist de egress: só o servidor onde o CRM roda chama este WAHA
+  # (receita viva em docs/runbooks/waha-hostgator.md)
+  include /etc/nginx/conf.d/crm-egress-allowlist.conf;
   deny all;
 
   location / {
@@ -550,7 +551,7 @@ create index idx_webhook_events_external_id
   on public.webhook_events_log (organization_id, external_id)
   where external_id is not null;
 
--- RLS: super-admin lê tudo; tenant lê apenas o seu (via app, com filtro manual)
+-- RLS: segunda camada; o app lê pelo servidor, com filtro manual de organização
 alter table public.webhook_events_log enable row level security;
 create policy "webhook_events_log_tenant_read"
   on public.webhook_events_log for select
@@ -558,8 +559,9 @@ create policy "webhook_events_log_tenant_read"
     organization_id is not null
     and organization_id in (select organization_id from public.fn_user_org_ids())
   );
--- INSERT/UPDATE: apenas service role (handler de webhook)
-revoke insert, update, delete on public.webhook_events_log from anon, authenticated;
+-- Leitura e escrita: apenas service role. A linha guarda endereço de recebimento, cabeçalhos
+-- e corpo; a tela dos recebimentos lê pela rota, que pede `manager`.
+revoke all on public.webhook_events_log from anon, authenticated;
 ```
 
 ### 3.5 RLS — recap & policies extras
@@ -593,7 +595,9 @@ create policy "messages_agent_insert_own_conversation"
 | `conversations` | `(organization_id, last_message_at desc nulls last)` | Inbox listing |
 | `conversations` | `(organization_id, last_inbound_at desc) where status='open' and assigned_to is null` | Fila de não-atribuídas |
 | `channel_sessions` | `(last_health_check_at) where status='WORKING'` | Cron `sync-sessions` |
-| `webhook_events_log` | `(status, received_at) where status in ('received','error')` | Cron `process-pending-webhooks` |
+| `webhook_events_log` | `(status, received_at) where status in ('received','error')` | Cron `webhook-replay` (o `process-pending-webhooks` desta spec) |
+
+> ⚠️ **`error` deixou de significar só "falhou, tente de novo" (issue #290).** Desde que a recusa de contrato passou a ser arquivada, uma linha `error` pode ser um corpo que **nunca** vai passar: o formato do fio mudou. O cron que reprocessa existe com outro nome — `app/api/v1/cron/webhook-replay` — e distingue os casos pelo começo do `error_message`: só relê linhas `transitoria:` (banco indisponível na ingestão, gravadas por `lib/waha/desfecho-do-webhook.ts`); `contrato_violado:` e `handler:` nunca voltam para a fila.
 
 ---
 
@@ -811,6 +815,8 @@ export class WahaClient {
 ### 4.4 Tratamento de erros
 
 `WahaError` carrega `code` semântico pra que callers decidam: retry (network/timeout/upstream_5xx) vs falha terminal (session_not_found/qr_not_available). O worker de envio (vide §7) usa essa classificação pra distinguir "retry com backoff" de "falha definitiva → mark message failed".
+
+Quando o WAHA já executou stop/start e a gravação do novo estado em `channel_sessions` falha, a rota de reconexão responde **`502 connection_sync_failed`** — código próprio, para não atribuir ao WAHA uma falha do banco do CRM. O `syncError` (code/message, com PII mascarada) vai para o log com o `requestId`, que também chega à tela.
 
 ---
 
@@ -1053,7 +1059,9 @@ export async function POST(
       error_message: err instanceof Error ? err.message : String(err),
       attempts: 1,
     }).eq("id", logRow!.id);
-    // 200 mesmo em erro: cron `process-pending-webhooks` re-processa
+    // ⚠️ Esboço original. O código real (`lib/waha/desfecho-do-webhook.ts`)
+    // devolve 503 + Retry-After quando a falha é TRANSITÓRIA (o WAHA reentrega),
+    // e 200 só quando tentar de novo não adianta. O cron é `webhook-replay`.
   }
 
   return new Response(null, { status: 200 });
@@ -1679,21 +1687,16 @@ Pra distinguir múltiplos celulares vinculados, fora do escopo MVP (WAHA não ex
 
 ---
 
-## 10. Crons (Vercel Cron)
+## 10. Crons
 
-`vercel.json`:
+A cadência vigente não mora neste documento: ela vive em `docker/scheduler/entrypoint.sh` — o crontab do serviço `scheduler` do compose, que é quem bate as rotas no self-host e é a única lista de agendamento sob gate. `tests/unit/cron-routes-scheduled.test.ts` confere essa lista contra o diretório `app/api/v1/cron/` nas duas direções: reprova rota de cron sem agendamento e agendamento apontando para rota que não existe. Para ver a lista de hoje:
 
-```json
-{
-  "crons": [
-    { "path": "/api/cron/wa/sync-sessions",            "schedule": "* * * * *" },
-    { "path": "/api/cron/wa/recover-stuck-messages",   "schedule": "* * * * *" },
-    { "path": "/api/cron/wa/process-pending-webhooks", "schedule": "* * * * *" }
-  ]
-}
+```bash
+grep -oE 'api/v1/cron/[a-z0-9-]+' docker/scheduler/entrypoint.sh | sort -u
 ```
 
-Auth via header `Authorization: Bearer ${INTERNAL_CRON_SECRET}` + `x-vercel-cron: 1`.
+O que esse comando devolve são os crons em vigor. **As subseções abaixo são planejamento, e nem toda
+rota nomeada nelas existe** — confira cada nome contra `ls app/api/v1/cron`. Toda rota de cron aceita `Authorization: Bearer <segredo>`, conferido contra `INTERNAL_CRON_SECRET` e `INTERNAL_SECRET`; parte delas usa o helper `autorizaCron()` (`lib/auth/cron-auth.ts`), que também aceita `x-cron-secret` — para ver quais, `grep -rl autorizaCron app/api/v1/cron/`.
 
 ### 10.1 `sync-sessions`
 
@@ -1778,6 +1781,8 @@ export async function GET(req: NextRequest) {
 ```
 
 ### 10.3 `process-pending-webhooks`
+
+> **Implementado como `app/api/v1/cron/webhook-replay`**, e diferente deste esboço em três pontos: relê só `status='error'` com `error_message` começando por `transitoria:` (nunca `received`, que é o evento ainda em voo, nem recusa de contrato); desiste em 20 tentativas (não 3), porque a rodada é por minuto e o banco pode ficar fora por um reinício inteiro; e ao desistir abre aviso `event_dead` na Central com o título `MENSAGEM_QUE_NAO_ENTROU` (`lib/event-log/aviso-de-evento-morto.ts`). O esboço abaixo fica como registro do desenho.
 
 ```ts
 export async function GET(req: NextRequest) {
@@ -2052,3 +2057,32 @@ select indexname from pg_indexes where schemaname = 'public'
 ## Confirmação
 
 Spec 03 escrita em `/Users/rafaelmelgaco/DeskcommCRM/docs/specs/03-spec-whatsapp-waha.md`. Contém: schema SQL completo das 5 tabelas (channel_sessions + warmup, conversations, messages, webhook_events_log) com RLS e indexes; wrapper TypeScript do WAHA com classes de erro; handlers completos de criação de sessão, webhook receiver com HMAC-SHA512 timing-safe, send pipeline com optimistic UI e pg_boss; rate limiter Redis (1msg/1.2s + jitter), spinning de copy DSL, daily limit, janela horária, detector STOP, warm-up; 3 crons; 7 edge cases tratados; hospedagem Railway → Hostgator; 14 testes de integração mapeados; 9 migrations ordenadas. Todas as regras W-01 a W-12, T-07 e AT-07 estão materializadas em código. Pronto pra crítica e Epics.
+
+## Conexão por código de pareamento (extensão da sessão existente)
+
+CONFIRMADO no código: `PairingOptions` é compartilhado por Conexões e onboarding.
+`POST /api/v1/channel-sessions/{id}/pairing-code` recebe `{phone_number}` e exige
+admin, prova MFA quando aplicável e suporte com permissão de escrita. O canal é
+resolvido por ID + organização autenticada. Arquivados e canais sem sessão são
+recusados. A camada `lib/channels/pairing-code.ts` consulta o estado remoto e só
+chama `POST /api/{session}/auth/request-code` em `SCAN_QR_CODE`; nunca faz logout
+ou restart. Usa credencial de servidor, timeout, validação da resposta e no-store.
+
+Proteção escolhida: uma tentativa por canal em janela de 30 segundos, com o
+contador Redis existente (fallback por processo). Telefone e código não são
+gravados nem incluídos na auditoria. `channel.pairing_code_requested` aparece
+na auditoria administrativa. O polling já existente confirma `WORKING`; erro
+oferece nova tentativa ou QR. Pareamento real exige a confirmação no celular.
+
+Fonte do contrato: https://waha.devlike.pro/docs/how-to/sessions/#get-pairing-code
+
+
+## Recusa de destino sem conta
+
+Antes do envio a um endereço de telefone ainda não resolvido, todas as grafias do número são consultadas pelo canal. Uma resposta positiva resolve o endereço e entra no memo da sessão por 10 minutos. Só respostas negativas explícitas de todas as grafias recusam; exceção, resposta ilegível ou ausência de grafia produz desconhecido e mantém o fallback de envio. Negativos não são memorizados, permitindo nova consulta se o número acabou de criar conta. Destinos de grupo, identidades opacas e canais de divulgação já resolvidos não são consultados.
+
+A recusa definitiva grava messages.status=failed, error_code=numero_sem_whatsapp, error_message="Este número não tem WhatsApp." e metadata.falha_de_envio.natureza=permanente pelo handler existente. O mesmo código e frase aparecem na bolha e na atividade de falha; o ledger/turno preservam a natureza e não repetem automaticamente o mesmo conteúdo recusado. Sem schema novo.
+
+A abertura por open-with-contact pergunta apenas ao adapter capaz da sessão escolhida, com dados da organização autenticada. Histórico recebido naquela conversa/sessão dispensa a consulta preliminar; a proteção de transporte permanece. False recusa com HTTP 422 e código numero_sem_whatsapp antes de criar/reabrir a conversa. Null/erro ou adapter sem capacidade preservam a abertura. O aviso usa o hook de escolha de canal compartilhado, atendendo Inbox/Contatos/funil/cartões sem duplicar regra em telas. O contato cadastral pode existir mesmo sem conta; não é removido pela recusa de conversa. A porta `POST /api/v1/messages` com `phone_number` traduz a mesma recusa para HTTP 422 e `numero_sem_whatsapp` antes de enviar, permitindo ao conector distinguir uma recusa definitiva de uma falha interna.
+
+Destino: núcleo, pois corrige o envio e a abertura comuns. Sem módulo, variável obrigatória ou serviço novo. Living System Checklist: entrada da tela/handler → adapter/check; saída da recusa → toast HTTP 422 ou messages.failed com código legível. Leitura preliminar não inventa auditoria de mutação; o envio mantém registro, atividade e auditoria existentes. Porta = Iniciar conversa no Inbox e demais consumidores da rota. Falha inconclusiva permite seguir; falha definitiva informa o motivo para corrigir o número e nova tentativa faz consulta fresca. IA/humano preservam o ledger de falhas permanentes; mapa numero-sem-whatsapp.architecture.json contém os consumidores reais. Prova em tests/e2e/numero-sem-whatsapp.spec.ts, com banco do baseline e transporte HTTP local simulado, sem mensagens reais.

@@ -3,7 +3,7 @@ import path from "node:path";
 
 import { describe, expect, it } from "vitest";
 
-import { NAV_DESTINATIONS, NAV_GROUPS } from "@/lib/navigation/registry";
+import { NAV_DESTINATIONS, NAV_GROUPS, searchable } from "@/lib/navigation/registry";
 
 /**
  * O teste que impede a bagunça de voltar.
@@ -31,10 +31,20 @@ const BASE = path.join(RAIZ, "app", "app");
  * e quem revisar o PR a lê.
  */
 const NAV_ALLOWLIST: Record<string, string> = {
+  "/app/settings/recados":
+    "porta é o ícone de recados no cabeçalho (de 360 px para cima), as faixas do topo e o cartão Recados no hub de Configurações, os três desenhados só para quem passa em `podeVerRecados` — fora do catálogo porque um cartão `minRole: \"admin\"` levaria o administrador de uma organização a um 404",
   "/app": "redirect para /app/inbox — não é tela, é o ponto de entrada",
   "/app/ai/agents/new":
     "sub-fluxo de criar agente, alcançado pelo botão dentro da lista de Agentes",
   "/app/team/invite": "sub-fluxo de convite, alcançado de dentro de Equipe",
+  "/app/hotelaria/hoteis/novo":
+    "sub-fluxo de cadastrar hotel (módulo hotelaria), alcançado pelo botão «Cadastrar hotel» na lista de Hotéis",
+  "/app/team/novo":
+    "sub-fluxo de criar usuário com senha provisória (#3876), alcançado pelo botão dentro de Equipe — mesma natureza do /app/team/invite",
+  "/app/campaigns/new":
+    "sub-fluxo de criar campanha, alcançado pelo botão dentro da lista de Campanhas",
+  "/app/campaigns/settings":
+    "padrões de campanha da organização, alcançados pelo botão dentro da lista de Campanhas — é ajuste que se faz uma vez, não tela de uso diário",
   "/app/settings/tenant/whatsapp": "redirect legado para /app/connections; mantido por links salvos",
   "/app/settings/canal-oficial":
     "redirect para /app/connections?aba=oficial desde o PR #105 — conectar canal passou a ter um lugar só. Conexões é a porta; a aba é navegação interna dela",
@@ -42,6 +52,23 @@ const NAV_ALLOWLIST: Record<string, string> = {
     "redirect para /app/connections?aba=oficial&sub=templates — template da Meta só existe por causa do canal oficial, e vive como sub-aba dele",
   "/app/settings/atualizacao":
     "porta é o rodapé de versão (VersionFooter), que aparece justamente quando há versão nova — melhor que um card fixo. Além disso é só do dono do servidor (is_platform_admin), papel que o registro não modela",
+  "/app/proposals/novo":
+    "sub-fluxo de criação de proposta, alcançado pelo botão 'Nova proposta' em /app/proposals",
+};
+
+/**
+ * Rotas DINÂMICAS que têm porta, apesar de `rotasNoDisco` pular todo segmento `[...]`.
+ *
+ * Não é exceção genérica: cada entrada nomeia a rota, e o teste ao fim confere que o arquivo
+ * existe e que o registro de fato gera a porta. Uma rota dinâmica nova sem entrada aqui continua
+ * sem porta declarada, e quem a criou tem de escrever o motivo.
+ */
+const ROTAS_GERADAS: Record<string, { arquivo: string; porque: string }> = {
+  "/app/m/[modulo]": {
+    arquivo: path.join("m", "[modulo]", "page.tsx"),
+    porque:
+      "rota gerada, uma porta por módulo conectado ativo da organização: o grupo Módulos do menu e o ⌘K nascem de `modulosNaTela` em tempo de execução (`destinosDosModulosConectados`, lib/navigation/registry.ts). Não há entrada estática possível, porque o slug é do pacote e não do produto; sem módulo ativo a rota dá 404 e a porta não existe",
+  },
 };
 
 /** Deriva as rotas estáticas a partir dos arquivos de página que existem. */
@@ -75,8 +102,16 @@ describe("completude da navegação", () => {
     );
     expect(
       semPorta,
+      // ⚠️ O ENDEREÇO AQUI É O `catalogo.ts`, e não o `registry.ts`.
+      //
+      // Esta mensagem mandava ao `registry.ts` — que é de onde este arquivo
+      // IMPORTA, mas onde não há nada a declarar: ele deriva `NAV_DESTINATIONS`
+      // de `NAV_CATALOG` e reexporta. Quem fosse reprovado pelo CI abriria um
+      // arquivo sem um único lugar para pôr a tela. É a mensagem de erro que a
+      // pessoa lê no pior momento; mandá-la ao arquivo errado é o defeito mais
+      // caro dos dois (o `CLAUDE.md` repetia o mesmo engano, já corrigido).
       `Tela sem porta — existe mas não se chega nela pela navegação.\n` +
-        `Adicione ao registro (lib/navigation/registry.ts) declarando grupo, ou\n` +
+        `Declare em lib/navigation/catalogo.ts (NAV_CATALOG), com seu grupo, ou\n` +
         `à NAV_ALLOWLIST deste arquivo COM a justificativa:\n  ${semPorta.join("\n  ")}`,
     ).toEqual([]);
   });
@@ -103,5 +138,20 @@ describe("completude da navegação", () => {
       .filter(([, motivo]) => motivo.trim().length < 20)
       .map(([rota]) => rota);
     expect(semJustificativa).toEqual([]);
+  });
+
+  it("toda rota dinâmica com porta gerada existe, tem motivo e o registro gera a porta", () => {
+    for (const [rota, { arquivo, porque }] of Object.entries(ROTAS_GERADAS)) {
+      expect(fs.existsSync(path.join(BASE, arquivo)), `rota gerada sem arquivo: ${rota}`).toBe(true);
+      expect(porque.trim().length, `rota gerada sem justificativa: ${rota}`).toBeGreaterThanOrEqual(
+        20,
+      );
+    }
+    const itens = searchable(false, "viewer", undefined, [], [], [{ slug: "acme-x", titulo: "X" }]);
+    expect(itens.map((d) => d.href)).toContain("/app/m/acme-x");
+  });
+
+  it("a rota gerada não vira entrada estática do catálogo", () => {
+    expect([...NO_REGISTRO].filter((h) => h.startsWith("/app/m/"))).toEqual([]);
   });
 });

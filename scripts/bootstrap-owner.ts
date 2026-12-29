@@ -20,6 +20,9 @@ import { createClient } from "@supabase/supabase-js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
+import { escolherModeloNoCatalogo } from "@/lib/ai/agents/escolher-modelo";
+import { normalizarIdioma } from "@/lib/i18n/idiomas";
+
 /** Lê env do processo; completa com .env / .env.local se rodando localmente. */
 function loadEnv(): Record<string, string> {
   const out: Record<string, string> = { ...process.env } as Record<string, string>;
@@ -51,15 +54,14 @@ const ORG_NAME = env.OWNER_ORG_NAME || "Minha Empresa";
  * faria uma instalação inteira em espanhol entregar o sistema em português para
  * todo mundo que o dono convidasse.
  *
- * Fecha para o padrão diante de qualquer valor desconhecido: um `.env` com
- * `APP_LOCALE=en` não pode derrubar a instalação nem escrever lixo no banco.
+ * Os idiomas aceitos são os do REGISTRO (`lib/i18n/registro.ts`), via
+ * `normalizarIdioma` — a mesma lista que o seletor oferece. Uma lista à mão
+ * envelhece calada: `en` e `fr` viraram idiomas de telas principais e o
+ * bootstrap seguia gravando a organização em português com `APP_LOCALE=en`
+ * (issue #7103). Valor desconhecido continua fechando no padrão: um `.env`
+ * com `APP_LOCALE=tlh` não derruba a instalação nem escreve lixo no banco.
  */
-const IDIOMAS_SERVIDOS = ["pt-BR", "es"] as const;
-const APP_LOCALE = (IDIOMAS_SERVIDOS as readonly string[]).includes(
-  (env.APP_LOCALE ?? "").trim(),
-)
-  ? (env.APP_LOCALE as string).trim()
-  : "pt-BR";
+const APP_LOCALE = normalizarIdioma((env.APP_LOCALE ?? "").trim());
 
 if (!SUPABASE_URL || !SERVICE_ROLE) {
   throw new Error("Faltam NEXT_PUBLIC_SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY.");
@@ -145,9 +147,17 @@ async function ensureOrg(ownerId: string): Promise<string> {
  * Anthropic, `LlmNotConfiguredError` em tudo, com a mensagem mandando cadastrar
  * justamente a chave que ele decidiu não usar.
  *
- * Escreve só o `provider`: o `default_model` fica com o que o trigger semeou
- * até alguém escolher na tela de Provedores, porque adivinhar um id de modelo
- * de outro provedor aqui seria inventar um valor que ninguém verificou.
+ * O par vai INTEIRO (`lib/ai/pontos/padrao-da-organizacao.ts`): o gatilho
+ * semeia `provider` e `default_model` da Anthropic juntos, e trocar só o
+ * provedor deixava `{openai, claude-sonnet-5}` — um id que a OpenAI não
+ * conhece, pedido por todo ponto que cai no padrão da empresa. O modelo sai do
+ * catálogo do provedor escolhido pela MESMA régua do onboarding
+ * (`escolherModeloNoCatalogo`), então nada aqui é inventado.
+ *
+ * Catálogo vazio (a OpenRouter chega com zero linhas até o cron de catálogo
+ * rodar) ou ilegível: grava só o `provider`, como antes. O par incoerente que
+ * sobra é resolvido na LEITURA por `lib/ai/gateway-binding.ts`, que troca o
+ * modelo pelo do catálogo assim que ele existir.
  */
 async function aplicarProvedorEscolhido(orgId: string): Promise<void> {
   const escolhido = (process.env.AI_PROVIDER ?? "").trim().toLowerCase();
@@ -164,9 +174,19 @@ async function aplicarProvedorEscolhido(orgId: string): Promise<void> {
   >;
   const llm = ((settings["llm"] as Record<string, unknown> | undefined) ?? {}) as Record<string, unknown>;
 
+  const escolha = await escolherModeloNoCatalogo(admin, escolhido);
+  const modelo = escolha?.escolhido ? escolha.modelId : null;
+  if (modelo === null) {
+    console.warn(
+      `[bootstrap] ${escolha === null ? "não consegui ler" : "ainda não há modelo no"} catálogo de "${escolhido}": ` +
+        `gravo só o provedor, e o modelo padrão se escolhe em Agente de IA → Provedores.`,
+    );
+  }
+  const novoLlm = modelo === null ? { ...llm, provider: escolhido } : { ...llm, provider: escolhido, default_model: modelo };
+
   const { error } = await admin
     .from("organizations")
-    .update({ settings: { ...settings, llm: { ...llm, provider: escolhido } } } as never)
+    .update({ settings: { ...settings, llm: novoLlm } } as never)
     .eq("id", orgId);
   if (error) {
     // Não derruba a instalação: a org existe e o operador consegue trocar o
@@ -178,7 +198,7 @@ async function aplicarProvedorEscolhido(orgId: string): Promise<void> {
     );
     return;
   }
-  console.log(`[bootstrap] provedor de IA da organização: ${escolhido}`);
+  console.log(`[bootstrap] provedor de IA da organização: ${escolhido}${modelo === null ? "" : ` (modelo ${modelo})`}`);
 }
 
 async function ensureMembership(userId: string, orgId: string): Promise<void> {

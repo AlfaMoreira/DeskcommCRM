@@ -37,7 +37,10 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { test, expect, type Page } from "@playwright/test";
+import { test, expect, type Page } from "./helpers/test";
+import { abrirConfiguracoesAvancadas } from "./helpers/editor-do-agente";
+
+import { zoomAte } from "./utils/canvas-do-fluxo";
 
 import { afirmarAdminDeTenantPuro } from "./utils/precondicao";
 import { generateTotp, msUntilNextTotpWindow } from "./utils/totp";
@@ -107,7 +110,7 @@ async function loginWithTotp(page: Page, email: string, secretTotp: string): Pro
   await page.goto("/login");
   await page.locator("#email").fill(email);
   await page.locator("#password").fill(creds.password);
-  await page.getByRole("button", { name: /entrar/i }).click();
+  await page.getByRole("button", { name: "Entrar", exact: true }).click();
   await page.waitForURL(/\/login\/mfa/);
 
   for (let attempt = 0; attempt < 2; attempt++) {
@@ -206,6 +209,8 @@ interface EnrollmentRow {
   status: string;
   outcome: string | null;
   steps_taken: number;
+  attempts: number;
+  last_error: string | null;
   next_eval_at: string | null;
   completed_at: string | null;
 }
@@ -269,8 +274,7 @@ test.describe("followup — jornada completa (Task 8.3)", () => {
       throw new Error("node ids ausentes após montar a paleta");
     }
 
-    const zoomOut = page.locator(".react-flow__controls-zoomout");
-    for (let i = 0; i < 6; i++) await zoomOut.click();
+    await zoomAte(page, 0.7);
     await page.waitForTimeout(300);
 
     const canvasBox = await page.getByTestId("flow-canvas").boundingBox();
@@ -284,14 +288,16 @@ test.describe("followup — jornada completa (Task 8.3)", () => {
     await moveNodeTo(page, endNoReplyId, ...at(260, 650));
     await moveNodeTo(page, endFallbackId, ...at(460, 650));
 
-    // Configura: classify → 1 classe "positivo" (troca o default hot/cold);
+    // Configura: classify → 1 classe "positivo" (troca o padrão Interessado/Sem interesse);
     // action → prompt_hint real; end-positivo → outcome "Convertido" (os
     // outros 2 fins ficam no default "Esgotado", coerente com no_reply/fallback).
     await page.locator(`[data-testid="node-card-${classifyId}"]`).click();
     const panel = page.getByTestId("node-config-panel");
     await panel.getByLabel("Classes (separadas por vírgula)").fill("positivo");
     await panel.getByLabel("Classes (separadas por vírgula)").blur();
-    await expect(page.locator(`[data-testid="node-card-${classifyId}"]`)).toContainText("1 classes");
+    // "1 classe", não "1 classes": o card conta em português, e esta linha fixava
+    // o plural errado que o produto mostrava.
+    await expect(page.locator(`[data-testid="node-card-${classifyId}"]`)).toContainText("1 classe · espera");
 
     await page.locator(`[data-testid="node-card-${actionId}"]`).click();
     const promptHint = "Pergunte com simpatia se ainda há interesse e ofereça ajuda para fechar.";
@@ -380,6 +386,8 @@ test.describe("followup — jornada completa (Task 8.3)", () => {
 
       await page.goto(`/app/ai/agents/${agentId}`);
       await expect(page.getByRole("heading", { name: agentName })).toBeVisible();
+      // Agente sem ajuste avançado abre no modo simples (doc 434); o campo medido é do avançado.
+      await abrirConfiguracoesAvancadas(page);
       const followupHeading = page.getByRole("heading", { name: "Follow-up", exact: true });
       await followupHeading.scrollIntoViewIfNeeded();
       const followupToggle = page.getByLabel("Habilitar gatilhos automáticos de follow-up");
@@ -523,11 +531,57 @@ test.describe("followup — jornada completa (Task 8.3)", () => {
     expect(atAction.status).toBe("active");
 
     const sendJob = runHelper(["find-job", seed.contactId, "send_message"]) as {
+      id: string;
+      status: string;
       payload: { node_id: string; prompt_hint: string };
     } | null;
     expect(sendJob, "engine deveria ter enfileirado um job_queue real pro nó action").toBeTruthy();
     expect(sendJob!.payload.node_id).toBe(actionId);
     expect(sendJob!.payload.prompt_hint).toBe(promptHint);
+
+    // =========================================================================
+    // 5b. [REAL engine] #7201 — O CRON LÊ A FILA PELO POSTGREST. Com o turno
+    //     ainda `pending`, o motor consulta `job_queue`, `channel_sessions` e
+    //     `channel_session_health` (`turnoDeEnvioPendente`, engine.ts). Os testes
+    //     de unidade usam cliente falso; só aqui a consulta chega ao PostgREST.
+    //
+    //     Turno recém-criado não está em espera (`run_after` = `created_at`) e
+    //     cairia na rechecagem comum, que TAMBÉM grava `action_recheck`. Por isso
+    //     o turno é posto em cada uma das duas esperas, e o que as separa da
+    //     rechecagem comum é `steps_taken` parado em 4 e a hora da volta.
+    //     Consulta que falha aparece como `attempts` 1 e `last_error`.
+    // =========================================================================
+    expect(sendJob!.status).toBe("pending");
+    const { id: turnoId } = sendJob!;
+    const esperaNaFila = { current_node_id: actionId, status: "active", steps_taken: 4, attempts: 0, last_error: null };
+    const rechecagens = () =>
+      (runHelper(["list-events", enrollmentId]) as string[]).filter((t) => t === "action_recheck").length;
+    const vencerERodarOCron = async (label: string): Promise<EnrollmentRow> => {
+      runHelper(["fast-forward-enrollment", enrollmentId]);
+      return pollEnrollment(enrollmentId, (e) => Date.parse(e.next_eval_at ?? "") > Date.now(), label);
+    };
+    expect(rechecagens()).toBe(0);
+
+    // Retido, com o canal fora do ar: volta a olhar em 1 h (a rechecagem comum, em 5 min).
+    runHelper(["status-do-canal", seed.channelSessionId, "STOPPED"]);
+    try {
+      expect(runHelper(["reter-job", turnoId])).toEqual({ canal: seed.channelSessionId });
+      const retido = await vencerERodarOCron("turno retido com o canal fora do ar");
+      expect(retido).toMatchObject(esperaNaFila);
+      expect(Date.parse(retido.next_eval_at!)).toBeGreaterThan(Date.now() + 50 * 60_000);
+      expect(rechecagens()).toBe(1);
+    } finally {
+      runHelper(["status-do-canal", seed.channelSessionId, "WORKING"]);
+    }
+
+    // Liberado com hora marcada: volta 5 min depois da vez. A chave do evento é a
+    // mesma da espera anterior, então a trilha continua com uma linha só.
+    const vez = Date.now() + 2 * 60 * 60_000;
+    runHelper(["liberar-job", turnoId, new Date(vez).toISOString()]);
+    const marcado = await vencerERodarOCron("turno liberado com hora marcada");
+    expect(marcado).toMatchObject(esperaNaFila);
+    expect(Date.parse(marcado.next_eval_at!)).toBe(vez + 5 * 60_000);
+    expect(rechecagens()).toBe(1);
 
     // [INJETADO] — aqui é onde um LLM real geraria a mensagem e o worker
     // chamaria completeTurnForEnrollment('sent') depois de enviar via WAHA.
@@ -561,6 +615,36 @@ test.describe("followup — jornada completa (Task 8.3)", () => {
     expect(classifyJob, "engine deveria ter enfileirado um job_queue real pro nó ai_classify").toBeTruthy();
     expect(classifyJob!.payload.node_id).toBe(classifyId);
     expect(classifyJob!.payload.classes).toEqual(["positivo"]);
+
+    // [INJETADO] O worker pega o job de classificar logo depois do envio, e o
+    // lead ainda não respondeu: o turno devolve `awaiting_reply`
+    // (followup-turn.ts) e a ponte grava SÓ o rastro da espera — nem passo,
+    // nem avanço. Antes do conserto, este job concluía `no_reply` e o fluxo
+    // saía por "sem resposta" segundos depois do envio.
+    runHelper(["complete-turn", creds.org_id, enrollmentId, classifyId, JSON.stringify({ kind: "awaiting_reply" })]);
+    const aindaEsperando = runHelper(["get-enrollment", enrollmentId]) as EnrollmentRow;
+    expect(aindaEsperando).toMatchObject({ current_node_id: classifyId, status: "waiting_reply", steps_taken: 6 });
+    expect(runHelper(["list-events", enrollmentId]) as string[]).toContain("classify_waiting");
+
+    // [REAL UI] O operador abre o dossiê pela fila (clique no contato) e lê
+    // que o fluxo ESPERA a resposta — não que travou.
+    await page.goto("/app/ai/followups");
+    await page.getByRole("tab", { name: "Fila" }).click();
+    await page.getByLabel("Buscar contato").fill(seed.contactName);
+    const rowEsperando = page
+      .locator('[data-testid="queue-row"]', { hasText: seed.contactName })
+      .filter({ hasText: flowName });
+    await expect(rowEsperando).toBeVisible({ timeout: 30_000 });
+    await rowEsperando.getByTestId("queue-abrir-dossie").click();
+    await page.waitForURL(new RegExp(`/app/ai/followups/enrollments/${enrollmentId}`));
+    const historia = page.getByTestId("dossie-timeline");
+    await expect(historia).toContainText("Esperando a resposta do cliente", { timeout: 30_000 });
+    await expect(historia).toContainText("o fluxo segue sem a resposta");
+    await expect(historia).not.toContainText("classify_waiting");
+    await page.screenshot({
+      path: path.join(ARTIFACTS_DIR, "followup-8.3-035-dossie-esperando-resposta.png"),
+      fullPage: true,
+    });
 
     runHelper([
       "simulate-inbound",
@@ -612,8 +696,12 @@ test.describe("followup — jornada completa (Task 8.3)", () => {
     expect(completed.outcome).toBe("converted");
     expect(completed.completed_at).toBeTruthy();
 
-      await page.reload();
+      // `goto`, não `reload`: a página aberta agora é o dossiê (passo 6).
+      await page.goto("/app/ai/followups");
       await page.getByRole("tab", { name: "Fila" }).click();
+      // A fila abre em "Em andamento"; o concluído só aparece com todos os status.
+      await page.getByLabel("Filtrar por status").click();
+      await page.getByRole("option", { name: "Todos os status", exact: true }).click();
       await page.getByLabel("Buscar contato").fill(seed.contactName);
       const finalRow = page
         .locator('[data-testid="queue-row"]', { hasText: seed.contactName })

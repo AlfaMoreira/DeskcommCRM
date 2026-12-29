@@ -1,6 +1,6 @@
 ---
 name: deskcomm-metricas
-description: Guia de análise das métricas de uma instalação do DeskcommCRM como um analista de dados experiente — conversão, funil, tempo de resposta, handoff, follow-ups, custo de IA, motivos de perda, horários de pico — lendo o banco por consultas agregadas sem dado pessoal. Use SEMPRE que alguém perguntar "como está o desempenho", "o agente está vendendo?", "por que a conversão caiu", "quanto estou gastando com IA", "onde o funil trava", "quantos atendimentos", "que horas os clientes mais falam", pedir relatório, dashboard ou análise estratégica das conversas, ou quiser saber se vale otimizar o prompt. Declara a régua de cada número, o fuso e o que não foi medido.
+description: 'Guia de análise das métricas de uma instalação do DeskcommCRM como um analista de dados experiente — conversão, funil, tempo de resposta, handoff, follow-ups, custo de IA, motivos de perda, horários de pico — lendo o banco por consultas agregadas sem dado pessoal. Use SEMPRE que alguém perguntar "como está o desempenho", "o agente está vendendo?", "por que a conversão caiu", "quanto estou gastando com IA", "onde o funil trava", "quantos atendimentos", "que horas os clientes mais falam", pedir relatório, dashboard ou análise estratégica das conversas, ou quiser saber se vale otimizar o prompt. Declara a régua de cada número, o fuso e o que não foi medido.'
 metadata:
   publico: dono do negócio, agência, operador
   leitura: SQL agregado via SUPABASE_DB_URL (pooler), nunca texto de mensagem
@@ -51,7 +51,7 @@ antes de rodar qualquer coisa.
 ## Passo 2 — o panorama (sempre, antes de aprofundar)
 
 Rode o bloco "panorama" de `references/consultas.md`: volume de mensagens recebidas por semana e
-por origem de resposta (IA, pessoa, celular), funil por origem com taxa de ganho sobre fechados e
+por origem de resposta (IA, pessoa, celular), funil por origem com taxa de fechamento (ganhos sobre fechados) e
 dias até ganhar, estagnação por etapa, handoffs (somando os dois runtimes), custo de IA por
 propósito com o furo de preço declarado, follow-ups por desfecho, conversas esperando resposta
 agora. Apresente em uma tabela por bloco, com a régua embaixo.

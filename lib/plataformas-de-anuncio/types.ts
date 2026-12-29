@@ -1,3 +1,7 @@
+import type { DadosDoContato } from "@/lib/conversoes/identificadores-do-envio";
+
+import type { IdentificadoresGoogle } from "./google/identificadores";
+
 /**
  * O vocabulário AGNÓSTICO do eixo de plataformas de anúncio.
  *
@@ -42,10 +46,17 @@
  * REPORTAR. Os dois conjuntos coincidem hoje e não têm por que coincidir sempre
  * — existe plataforma que atribui e não recebe conversão de volta.
  */
+export type ApiDeConversaoGoogle = "google_ads" | "data_manager";
+
 export type PlataformaDeAnuncio = "meta_ads" | "google_ads";
 
-/** Só `Purchase` hoje. `Lead` é a Fase 2 e entra quando `lead.created` for consumido. */
-export type NomeDoEvento = "Purchase";
+/**
+ * Venda, qualificação e cada etapa configurada são resultados distintos e
+ * deduplicados separadamente. `Etapa:<uuid>` vem das regras por etapa do Google
+ * (0436) e `MetaEtapa:<uuid>` das da Meta (0524).
+ */
+export type NomeDoEvento =
+  "Purchase" | "LeadSubmitted" | "QualifiedLead" | `Etapa:${string}` | `MetaEtapa:${string}`;
 
 /**
  * Uma conversão pronta para sair — no formato da CASA, não no da plataforma.
@@ -55,10 +66,12 @@ export type NomeDoEvento = "Purchase";
  */
 export interface ConversaoOffline {
   organizationId: string;
-  leadId: string;
+  /** Nulo apenas no LeadSubmitted por clique quando nenhum card foi criado. */
+  leadId: string | null;
   evento: NomeDoEvento;
   /**
-   * Deduplicação, determinística: `<leadId>:<evento>`.
+   * Deduplicação determinística: por lead nos eventos antigos, por clique no
+   * LeadSubmitted causal. O transporte nunca deriva esta identidade.
    *
    * A plataforma descarta a segunda cópia com o mesmo par (id, evento). É a
    * SEGUNDA camada — a primeira é o índice único do livro-razão. Duas porque
@@ -72,12 +85,46 @@ export interface ConversaoOffline {
    * um backlog de drain virar atribuição errada em vez de erro visível.
    */
   ocorridoEm: Date;
-  /** O clique que originou a conversa — `ad_source_id` do contato (0164). */
+  /**
+   * O clique que originou a conversa — `ad_source_id` do contato (0164).
+   * Vazio quando a pessoa chegou pela página com UTM da Meta: aí a identidade
+   * é só o telefone, e o transporte declara a origem de acordo.
+   */
   cliqueDeOrigem: string;
+  /**
+   * A identidade do NAVEGADOR, quando o clique foi capturado na PÁGINA
+   * (formulário, #2317): o `fbc`/`fbp` que a landing page mandou. Só existe
+   * junto com `cliqueDeOrigem` vazio — é o outro lado da mesma troca: quem tem
+   * `ctwa_clid` não tem cookie de página, e quem tem cookie de página não veio
+   * de uma conversa. Quem lê `cliqueDeOrigem` para decidir a origem declarada
+   * não precisa olhar este campo; o transporte, sim, para montar o
+   * `user_data`.
+   */
+  identidadeDoNavegador?: { fbc: string | null; fbp: string | null };
+  identificadoresGoogle?: IdentificadoresGoogle;
   /** E.164 sem `+`, ainda EM CLARO: o hash é responsabilidade do transporte. */
   telefone: string | null;
-  valorCentavos: number;
+  /**
+   * Os identificadores que a REGRA DA ETAPA escolheu (#5391), no vocabulário
+   * de `lib/conversoes/identificadores-do-envio.ts`. Ausente = padrão de hoje,
+   * não lista vazia: é o que permite este transporte entrar antes da fatia da
+   * configuração sem mudar um único byte do que já sai.
+   */
+  identificadores?: readonly string[];
+  /**
+   * Os dados do contato que os identificadores escolhidos podem usar. Vem em
+   * claro do CRM; quem decide o FORMATO (hash, normalização, em claro) é o
+   * transporte de cada plataforma.
+   */
+  dadosDoContato?: DadosDoContato;
+  valorCentavos: number | null;
   moeda: string;
+  /**
+   * O nome do evento NO FIO, quando ele não é o `evento` do livro-razão — o
+   * evento padrão de uma regra de etapa da Meta (`InitiateCheckout`,
+   * `LeadSubmitted`…), enquanto o livro-razão guarda `MetaEtapa:<uuid>`.
+   */
+  eventoNaPlataforma?: string | null;
 }
 
 /**
@@ -99,29 +146,76 @@ export interface ConversaoOffline {
  */
 export type ResultadoDeEnvio =
   | { tipo: "ok"; detalhe?: string }
+  | { tipo: "processando"; protocolo: string; detalhe: string }
   | { tipo: "transitorio"; detalhe: string; tentarEmMs?: number }
-  | { tipo: "permanente"; detalhe: string };
+  | { tipo: "permanente"; detalhe: string; rejeicaoConfirmada?: boolean };
 
-/** As credenciais que o transporte precisa, já decifradas. */
+/**
+ * As credenciais que o transporte precisa, já decifradas.
+ *
+ * `datasetId`/`accessToken`/`testEventCode` são o formato que a Meta usa
+ * (token longo-vivo, direto). O Google Ads não cabe nesse molde — o access
+ * token dele expira em ~1h e é derivado na hora, a partir de um refresh
+ * token, pelo PRÓPRIO transporte (`google/conversions.ts`), não por
+ * `credenciais.ts`, que é agnóstico e não sabe fazer essa troca. `google`
+ * carrega o que falta: o refresh token decifrado e os três identificadores
+ * de para onde reportar (migration 0307). `undefined` para quem não é Google.
+ */
 export interface CredencialDeConversao {
   datasetId: string;
   accessToken: string;
   /** Preenchido = envio marcado como teste, não conta para otimização. */
   testEventCode: string | null;
+  /**
+   * Os ids que a Meta exige em `user_data` quando o evento é
+   * `business_messaging`/`whatsapp` (#2098): sem um dos dois ela recusa o
+   * Purchase com error_subcode 2804116. Vem de
+   * `organizations.settings.conversions` (ver `meta/identidade.ts`), não de
+   * coluna — e é `null` quando a organização não informou: o transporte não
+   * inventa id, manda sem e deixa a recusa ser da Meta, com a mensagem dela.
+   */
+  meta?: {
+    pageId: string | null;
+    whatsappBusinessAccountId: string | null;
+  };
+  google?: {
+    api?: ApiDeConversaoGoogle;
+    /** Decifrado; NUNCA o access token — esse é derivado a cada envio. */
+    refreshToken: string;
+    customerId: string;
+    /** `null` = acesso direto, sem conta de gerente (MCC). */
+    loginCustomerId: string | null;
+    conversionActionId: string;
+    /** Negócio ganho sem valor (0436). Ausente = `obrigatorio`, o comportamento de sempre. */
+    modoDeValorDaVenda?: "obrigatorio" | "quando_houver" | "nunca";
+    /** Envia o telefone em SHA-256 (E.164) junto da conversão (0436). */
+    enviarTelefone?: boolean;
+  };
 }
 
-/**
- * O contrato que todo transporte de conversão cumpre.
- *
- * `google_ads` não implementa nenhum hoje — e a ausência é DECLARADA no
- * registry, não deduzida do silêncio (invariante 4).
- */
+/** O contrato que todo transporte de conversão cumpre. */
 export interface TransporteDeConversao {
   plataforma: PlataformaDeAnuncio;
-  enviar(
+  consultar?(credencial: CredencialDeConversao, protocolo: string): Promise<ResultadoDeEnvio>;
+  enviar(credencial: CredencialDeConversao, conversao: ConversaoOffline): Promise<ResultadoDeEnvio>;
+  /**
+   * QUAIS campos de identificador este evento leva DE FATO no payload (#5391),
+   * com o nome que o vocabulário usa (`ph`, `fbc`, `em`…).
+   *
+   * Existe para a conferência do MÍNIMO da etapa não ter lista própria: quem
+   * responde é o MESMO código que monta o payload, então um dado que o
+   * transporte deixe de mandar (ou passe a mandar) muda a resposta no mesmo
+   * commit. Uma lista paralela no chamador continuaria dizendo "presente" para
+   * um campo que a normalização do transporte descartou — e o evento sairia
+   * sem o identificador que a etapa exige, com `sent` no livro-razão.
+   *
+   * Devolve os campos do payload, não só os do vocabulário: filtrar pelo
+   * vocabulário é do chamador, que é quem conhece a plataforma da regra.
+   */
+  identificadoresNoEvento(
     credencial: CredencialDeConversao,
     conversao: ConversaoOffline,
-  ): Promise<ResultadoDeEnvio>;
+  ): string[];
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -193,7 +287,22 @@ export type FalhaDeLeitura =
   | "transitorio";
 
 export type ResultadoDeLeitura<T> =
-  | { ok: true; dados: T }
+  | {
+      ok: true;
+      dados: T;
+      /**
+       * Ressalva da leitura que quem olha a TELA precisa saber, mesmo tendo dado.
+       *
+       * Hoje é uma só, e vem da repetição sem os campos do Connect rate (ver
+       * `lerInsights`): o dado chegou, mas uma coluna ficou vazia porque a
+       * plataforma recusou o campo. Coluna vazia sem explicação é
+       * indistinguível de "esta campanha não mediu" — e trocar um erro visível
+       * (a tela caindo) por um erro invisível (número ausente com cara de zero)
+       * é pior. O motivo CRU do provedor fica no log do servidor; aqui vai a
+       * frase que a tela consegue mostrar.
+       */
+      aviso?: string;
+    }
   | { ok: false; falha: FalhaDeLeitura; detalhe: string };
 
 /**
@@ -230,12 +339,27 @@ export interface LinhaDeCampanha {
   /** `effective_status` — a veiculação real, que difere do status quando o pai está pausado. */
   veiculacao: string | null;
   objetivo: string | null;
+  /**
+   * `created_time` da campanha, como a plataforma manda (`…+0000`).
+   *
+   * Nulo quando a linha veio SÓ de insights — campanha apagada entre as duas
+   * chamadas, ou payload sem o campo. A ordenação trata nulo como "sem data" e
+   * joga a linha para o fim, em vez de tratá-la como 1970 (#3911).
+   */
+  criadaEm: string | null;
+  /** `start_time` da campanha. Desempata `criadaEm` igual, e serve de data quando ela falta. */
+  iniciadaEm: string | null;
   resultado: ResultadoDaCampanha;
   gasto: number | null;
   impressoes: number | null;
   alcance: number | null;
   cpm: number | null;
   ctr: number | null;
+  /**
+   * Percentual já calculado (visualizações da página ÷ cliques no link × 100).
+   * Nulo em campanha sem clique no link ou cujo objetivo não leva a uma página.
+   */
+  connectRate: number | null;
   frequencia: number | null;
   cpc: number | null;
   /** Percentual já calculado (reproduções ÷ impressões × 100). Nulo em campanha sem vídeo. */

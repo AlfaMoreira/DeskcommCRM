@@ -11,6 +11,21 @@ import { requireSupportWrite } from "@/lib/impersonate/support";
  * tipo por lugar nenhum**: nem rota, nem tela. Uma organização recebia três
  * tipos semeados e ficava com eles para sempre.
  *
+ * ─── A REGRA DE ALTERAR/DESATIVAR NÃO MORA MAIS AQUI ─────────────────────
+ *
+ * `PATCH` e `DELETE` são borda: `requireSupportWrite`, `resolveAuthDual`,
+ * `tetoDeEscritaDoToken`, o Zod e a resposta. A regra — o filtro de campo
+ * `undefined`, a conferência do canal e do modelo do lembrete, o `update` com
+ * `organization_id` no filtro, o 404 e a auditoria — está em
+ * `lib/agenda/tipos-de-agendamento.ts`, ao lado de `consulta.ts`. Motivo: quem
+ * não é rota (servidor MCP, automação) precisava do MESMO comportamento e só
+ * tinha dois caminhos ruins, chamar esta API por HTTP ou copiar a regra. Ver a
+ * issue #4688.
+ *
+ * O `POST` continua com a regra aqui: ele repete a conferência do canal e do
+ * modelo, e agora usa os MESMOS ajudantes exportados do módulo — mas o fluxo de
+ * criação fica fora deste pedido para o PR continuar pequeno.
+ *
  * ─── Desativar, nunca apagar ─────────────────────────────────────────────
  *
  * `calendar_appointments.event_type_id` aponta para cá. Apagar o tipo levaria
@@ -18,99 +33,51 @@ import { requireSupportWrite } from "@/lib/impersonate/support";
  * DELETE aqui grava `is_active = false`: some da tela de marcar e continua
  * respondendo pelo passado. É o mesmo raciocínio do anti-pattern 7 da doutrina
  * (cascade fantasma).
+ *
+ * ─── E a volta mora AO LADO, não aqui ────────────────────────────────────
+ *
+ * Reativar é `POST /api/v1/agenda/tipos/reativar`. `is_active` está fora de
+ * `camposDoTipo` DE PROPÓSITO: aceitá-lo no PATCH deixaria o mesmo pedido que
+ * muda a duração desligar o tipo, e a trilha registraria a religada como
+ * `agenda.tipo_alterado { campos: ["is_active"] }` — indistinguível de uma
+ * alteração de campo qualquer.
+ *
+ * ⚠️ Essa exclusão é silenciosa e já custou: Zod DESCARTA chave desconhecida sem
+ * dizer nada, então o botão "Reativar" da tela mandou `is_active` para cá
+ * durante toda a vida dele e recebeu 422 "Nenhum campo para alterar." — uma
+ * recusa que não nomeia o que foi descartado. Quem vigia a travessia hoje é
+ * `tests/unit/agenda-reativar-tipo.test.ts`.
+ *
+ * Auth: sessão de navegador OU Bearer `dsk_...` (api_tokens) via
+ * `lib/api/auth-dual.ts` — a mesma dualidade das demais rotas de configuração
+ * que aceitam token. No ramo do token, a org sai da linha do token.
  */
+import { randomUUID } from "node:crypto";
 import { type NextRequest } from "next/server";
 import { z } from "zod";
 
+import { resolveAuthDual, tetoDeEscritaDoToken } from "@/lib/api/auth-dual";
 import { fail, ok } from "@/lib/api/wrappers";
 import { audit } from "@/lib/audit";
-import { requireRole } from "@/lib/auth/require-role";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { listaTiposDeAtendimento } from "@/lib/agenda/consulta";
+import {
+  alterarSchema,
+  alterarTipoDeAgendamento,
+  camposDoTipo,
+  desativarSchema,
+  desativarTipoDeAgendamento,
+  recusaDoCanalDoLembrete,
+  recusaDoModeloDoLembrete,
+} from "@/lib/agenda/tipos-de-agendamento";
 import { traduzir } from "@/lib/i18n/dicionario";
 
 export const dynamic = "force-dynamic";
 
-/** As dez do CHECK da tabela. Fora daqui o Postgres recusa — melhor recusar antes. */
-const CATEGORIAS = [
-  "consulta", "procedimento", "retorno", "visita", "vistoria",
-  "reuniao", "call", "orcamento", "demonstracao", "outro",
-] as const;
-
-const LOCAIS = ["in_person", "phone", "whatsapp", "video_link", "google_meet"] as const;
-
-/**
- * Os limites são os MESMOS do CHECK do banco, e isso é deliberado.
- *
- * Zod aqui não substitui a constraint: ela é a verdade e continua valendo para
- * quem escrever por SQL. O que a validação faz é transformar um 500 de constraint
- * — que aparece como "erro interno" para quem está usando — numa recusa 422 que
- * diz o que está fora.
- */
-const camposDoTipo = {
-  name: z.string().trim().min(2).max(80),
-  category: z.enum(CATEGORIAS),
-  duration_minutes: z.number().int().min(5).max(1440),
-  location_kind: z.enum(LOCAIS),
-  description: z.string().trim().max(500).nullish(),
-  location_details: z.string().trim().max(300).nullish(),
-  default_owner_user_id: z.string().uuid().nullish(),
-  requires_confirmation: z.boolean().optional(),
-  buffer_before_minutes: z.number().int().min(0).max(720).optional(),
-  buffer_after_minutes: z.number().int().min(0).max(720).optional(),
-  minimum_notice_minutes: z.number().int().min(0).max(43_200).optional(),
-  booking_window_days: z.number().int().min(1).max(365).optional(),
-  /**
-   * O LEMBRETE — os dois campos que o cron `agenda-reminder` lê e que ninguém
-   * conseguia escrever.
-   *
-   * A 0177 criou as colunas, a 0194 as pôs em `default false` deixando escrito
-   * que ligar por padrão "fica com o dono do produto NO DIA em que o disparador
-   * nascer", e o `99c33257` fez o disparador nascer. Faltava a outra metade do
-   * par: `reminder_enabled` não estava em schema nenhum aqui nem na tela, então
-   * a rodada do cron devolvia zero linhas em TODA instalação — capacidade que
-   * existe e não tem como ser usada (invariante 6 do Sistema Vivo).
-   *
-   * **Continua nascendo desligado.** Não há `.default(true)`: quem não manda o
-   * campo não liga nada, e o default da coluna segue sendo `false`. Mandar
-   * mensagem para o telefone de um cliente é irreversível.
-   */
-  reminder_enabled: z.boolean().optional(),
-  /**
-   * ⚠️ ESTA FAIXA É MAIS ESTREITA QUE O CHECK DO BANCO, E ISSO CONTRARIA O
-   * PARÁGRAFO ACIMA DE PROPÓSITO.
-   *
-   * A coluna aceita `between 0 and 43200`, e os campos vizinhos copiam o CHECK
-   * porque lá a borda do banco É a borda do sentido: `buffer_after_minutes = 0`
-   * é "sem folga", uma configuração legítima. Aqui as duas bordas do CHECK
-   * produzem lembrete que não lembra:
-   *
-   * - **0 min** nunca sai. `estaNaHora` recusa `comeca <= agora`, então um
-   *   lembrete marcado para o próprio instante do compromisso é descartado em
-   *   toda rodada até a linha sair da varredura. O piso é 15 min porque o cron
-   *   roda a cada 5: abaixo de três ciclos, uma rodada atrasada come a
-   *   antecedência inteira e o aviso chega depois de a pessoa já ter saído.
-   * - **43200 min (30 dias)** não é lembrete, é convite. O teto é 10080 (7
-   *   dias), que cobre o "semana que vem" de clínica e imobiliária.
-   *
-   * A borda continua sendo do banco para quem escreve por SQL — aqui a recusa é
-   * só antes, com nome. Uma linha semeada fora desta faixa (só por SQL direto;
-   * o default da 0177 é 1440) segue valendo no banco e o cron a respeita: o que
-   * ela perde é poder ser reenviada por esta rota sem entrar na faixa.
-   */
-  reminder_minutes_before: z
-    .number()
-    .int()
-    .min(15, { message: "O lembrete precisa sair pelo menos 15 minutos antes do compromisso." })
-    .max(10_080, { message: "O lembrete não pode sair mais de 7 dias (10080 minutos) antes." })
-    .optional(),
-};
-
 const criarSchema = z.object(camposDoTipo);
-// `.partial()` em vez de repetir os doze campos como opcionais: repetir criaria
-// duas listas para manter em sincronia, e a segunda envelhece calada.
-const alterarSchema = criarSchema.partial().extend({ id: z.string().uuid() });
-const desativarSchema = z.object({ id: z.string().uuid() });
+// Somente a criação pode nascer como serviço em rascunho. O PATCH legado não
+// ganha uma porta de ativação: a programação é validada pelo núcleo de serviços.
+const criarComRascunhoSchema = criarSchema.extend({ service_draft: z.boolean().optional() });
 
 /**
  * O slug sai do NOME, e é estável depois de criado.
@@ -121,19 +88,26 @@ const desativarSchema = z.object({ id: z.string().uuid() });
  * e não "mudou de nome". Por isso o PATCH nunca o toca.
  */
 function slugDe(nome: string): string {
-  return nome
-    .normalize("NFD")
-    .replace(/[̀-ͯ]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 60) || "tipo";
+  return (
+    nome
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 60) || "tipo"
+  );
 }
 
 export async function GET(req: NextRequest): Promise<Response> {
-  const requestId = req.headers.get("x-request-id") ?? undefined;
-  const autorizado = await requireRole("viewer", { requestId, resource: "calendar_event_types" });
-  if (!autorizado.ok) return autorizado.response;
+  const requestId = req.headers.get("x-request-id") ?? randomUUID();
+  const authz = await resolveAuthDual(req, {
+    requestId,
+    resource: "calendar_event_types",
+    role: "viewer",
+    scope: "mcp:read",
+  });
+  if (!authz.ok) return authz.response;
 
   // A MESMA coleta que a ferramenta MCP usa. Esta query era inline aqui, e havia
   // outras três iguais no repo — a tela e a IA respondendo por recortes
@@ -141,7 +115,7 @@ export async function GET(req: NextRequest): Promise<Response> {
   //
   // `incluirInativos: true` porque quem chama esta rota administra o cadastro:
   // esconder o tipo desativado tiraria dele a única porta para reativá-lo.
-  const r = await listaTiposDeAtendimento(createAdminClient(), autorizado.org.orgId, {
+  const r = await listaTiposDeAtendimento(createAdminClient(), authz.organizationId, {
     incluirInativos: true,
   });
   if (!r.ok) return fail("internal_error", r.motivoParaOperador, 500, { requestId });
@@ -169,7 +143,22 @@ export async function GET(req: NextRequest): Promise<Response> {
       // ligado — só como pedir que ligue. Um PATCH cego sobre um estado que a
       // leitura não conta é o mesmo controle decorativo, do outro lado.
       reminder_enabled: t.lembreteLigado,
+      levar_dados_do_negocio: t.levarDadosDoNegocio,
+      reminder_channel_session_id: t.lembreteCanalId ?? null,
+      reminder_meta_template_id: t.lembreteModeloId ?? null,
       reminder_minutes_before: t.lembreteAntecedenciaMin,
+      reminder_extra_offsets_minutes: t.lembreteDegrausExtras,
+      reminder_body: t.lembreteMensagem,
+      reminder_bodies: t.lembreteMensagens,
+      meeting_delivery_body: t.entregaDoMeetMensagem ?? null,
+      meeting_rescheduled_body: t.remarcacaoDoMeetMensagem ?? null,
+      reminder_sem_link_offsets_minutes: t.lembreteDegrausSemLink,
+      default_price_cents: t.precoPadraoCents,
+      // #5291: quem está habilitado no tipo, para clientes da API. A visão Quadro
+      // NÃO lê daqui: recebe a mesma lista pelo page.tsx, que lê a tabela direto.
+      professionals: t.professionals,
+      ...(t.servico ? { service_enabled: true, booking_mode: t.servico.booking_mode, service_capacity: t.servico.capacity,
+        service_revision: t.servico.revision, service_publication_mode: t.servico.publication_mode } : {}),
     })),
     { requestId },
   );
@@ -179,42 +168,68 @@ export async function POST(req: NextRequest): Promise<Response> {
   const supportDenied = await requireSupportWrite();
   if (supportDenied) return supportDenied;
 
-  const requestId = req.headers.get("x-request-id") ?? undefined;
-  const autorizado = await requireRole("manager", { requestId, resource: "calendar_event_types" });
-  if (!autorizado.ok) return autorizado.response;
-  const t = (texto: string) => traduzir(texto, autorizado.user.idioma);
+  const requestId = req.headers.get("x-request-id") ?? randomUUID();
+  const authz = await resolveAuthDual(req, {
+    requestId,
+    resource: "calendar_event_types",
+    role: "manager",
+    scope: "mcp:write",
+  });
+  if (!authz.ok) return authz.response;
+  const t = (texto: string) => traduzir(texto, authz.idioma ?? "pt-BR");
 
-  const lido = criarSchema.safeParse(await req.json().catch(() => ({})));
+  const teto = await tetoDeEscritaDoToken(authz, "agenda_tipos", requestId ?? "");
+  if (teto) return teto;
+
+  const lido = criarComRascunhoSchema.safeParse(await req.json().catch(() => ({})));
   if (!lido.success) {
     // A mensagem do Zod passa pelo dicionário, e não direto ao corpo da resposta:
     // as recusas de `reminder_minutes_before` são escritas em português nesta
     // rota, e quem opera em espanhol as receberia cruas. Texto sem entrada
     // degrada para ele mesmo — que é o contrato de `traduzir`.
-    return fail("validation_failed", t(lido.error.issues[0]?.message ?? "corpo inválido"), 422, { requestId });
+    return fail("validation_failed", t(lido.error.issues[0]?.message ?? "corpo inválido"), 422, {
+      requestId,
+    });
   }
 
   const admin = createAdminClient();
+  const recusaDoCanal = await recusaDoCanalDoLembrete(admin, authz.organizationId, lido.data, t);
+  if (recusaDoCanal) {
+    return fail(recusaDoCanal.code, recusaDoCanal.message, recusaDoCanal.status, { requestId });
+  }
+  const recusaDoModelo = await recusaDoModeloDoLembrete(admin, authz.organizationId, lido.data, t);
+  if (recusaDoModelo) {
+    return fail(recusaDoModelo.code, recusaDoModelo.message, recusaDoModelo.status, { requestId });
+  }
+  const { service_draft, ...fields } = lido.data;
   const { data, error } = await admin
     .from("calendar_event_types")
-    .insert({ ...lido.data, organization_id: autorizado.org.orgId, slug: slugDe(lido.data.name) })
+    .insert({ ...fields, ...(service_draft ? { service_enabled: true, is_active: false, default_owner_user_id: null } : {}), organization_id: authz.organizationId, slug: slugDe(lido.data.name) })
     .select("id, slug")
     .single();
 
   if (error) {
     // 23505 é o slug repetido — recusa esperada, não erro de sistema.
     if (error.code === "23505") {
-      return fail("conflict", `Já existe um tipo com o nome "${lido.data.name}".`, 409, { requestId });
+      return fail("conflict", `Já existe um tipo com o nome "${lido.data.name}".`, 409, {
+        requestId,
+      });
     }
     return fail("internal_error", error.message, 500, { requestId });
   }
 
   await audit({
-    actorUserId: autorizado.user.id,
+    actorUserId: authz.actor.type === "user" ? authz.actor.id : null,
+    actorApiTokenId: authz.apiTokenId ?? null,
     action: "agenda.tipo_criado",
-    organizationId: autorizado.org.orgId,
+    organizationId: authz.organizationId,
     resourceType: "calendar_event_types",
     resourceId: data.id,
-    metadata: { nome: lido.data.name, categoria: lido.data.category, duracao: lido.data.duration_minutes },
+    metadata: {
+      nome: lido.data.name,
+      categoria: lido.data.category,
+      duracao: lido.data.duration_minutes,
+    },
   });
   return ok(data, { requestId, status: 201 });
 }
@@ -223,78 +238,64 @@ export async function PATCH(req: NextRequest): Promise<Response> {
   const supportDenied = await requireSupportWrite();
   if (supportDenied) return supportDenied;
 
-  const requestId = req.headers.get("x-request-id") ?? undefined;
-  const autorizado = await requireRole("manager", { requestId, resource: "calendar_event_types" });
-  if (!autorizado.ok) return autorizado.response;
-  const t = (texto: string) => traduzir(texto, autorizado.user.idioma);
+  const requestId = req.headers.get("x-request-id") ?? randomUUID();
+  const authz = await resolveAuthDual(req, {
+    requestId,
+    resource: "calendar_event_types",
+    role: "manager",
+    scope: "mcp:write",
+  });
+  if (!authz.ok) return authz.response;
+  const t = (texto: string) => traduzir(texto, authz.idioma ?? "pt-BR");
+
+  const teto = await tetoDeEscritaDoToken(authz, "agenda_tipos", requestId ?? "");
+  if (teto) return teto;
 
   const lido = alterarSchema.safeParse(await req.json().catch(() => ({})));
   if (!lido.success) {
     // Idem ao POST: o dicionário na borda, para a recusa do lembrete chegar
     // legível a quem opera em espanhol.
-    return fail("validation_failed", t(lido.error.issues[0]?.message ?? "corpo inválido"), 422, { requestId });
-  }
-  const { id, ...campos } = lido.data;
-  if (Object.keys(campos).length === 0) {
-    // Recusa em vez de UPDATE vazio: "alterei" sobre nada é a mesma família de
-    // mentira que o "Marcado ✓" sem linha no banco.
-    return fail("validation_failed", t("Nenhum campo para alterar."), 422, { requestId });
+    return fail("validation_failed", t(lido.error.issues[0]?.message ?? "corpo inválido"), 422, {
+      requestId,
+    });
   }
 
-  const admin = createAdminClient();
-  const { data, error } = await admin
-    .from("calendar_event_types")
-    .update(campos)
-    .eq("id", id)
-    .eq("organization_id", autorizado.org.orgId)
-    .select("id")
-    .maybeSingle();
+  const r = await alterarTipoDeAgendamento(
+    createAdminClient(),
+    { organizationId: authz.organizationId, actor: authz.actor, apiTokenId: authz.apiTokenId ?? null, t },
+    lido.data,
+  );
+  if (!r.ok) return fail(r.code, r.message, r.status, { requestId });
 
-  if (error) return fail("internal_error", error.message, 500, { requestId });
-  if (!data) return fail("not_found", t("Tipo de agendamento não encontrado."), 404, { requestId });
-
-  await audit({
-    actorUserId: autorizado.user.id,
-    action: "agenda.tipo_alterado",
-    organizationId: autorizado.org.orgId,
-    resourceType: "calendar_event_types",
-    resourceId: id,
-    metadata: { campos: Object.keys(campos) },
-  });
-  return ok(data, { requestId });
+  return ok(r.data, { requestId });
 }
 
 export async function DELETE(req: NextRequest): Promise<Response> {
   const supportDenied = await requireSupportWrite();
   if (supportDenied) return supportDenied;
 
-  const requestId = req.headers.get("x-request-id") ?? undefined;
-  const autorizado = await requireRole("manager", { requestId, resource: "calendar_event_types" });
-  if (!autorizado.ok) return autorizado.response;
-  const t = (texto: string) => traduzir(texto, autorizado.user.idioma);
+  const requestId = req.headers.get("x-request-id") ?? randomUUID();
+  const authz = await resolveAuthDual(req, {
+    requestId,
+    resource: "calendar_event_types",
+    role: "manager",
+    scope: "mcp:write",
+  });
+  if (!authz.ok) return authz.response;
+  const t = (texto: string) => traduzir(texto, authz.idioma ?? "pt-BR");
+
+  const teto = await tetoDeEscritaDoToken(authz, "agenda_tipos", requestId ?? "");
+  if (teto) return teto;
 
   const lido = desativarSchema.safeParse(await req.json().catch(() => ({})));
   if (!lido.success) return fail("validation_failed", t("corpo inválido"), 422, { requestId });
 
-  const admin = createAdminClient();
-  const { data, error } = await admin
-    .from("calendar_event_types")
-    .update({ is_active: false })
-    .eq("id", lido.data.id)
-    .eq("organization_id", autorizado.org.orgId)
-    .select("id")
-    .maybeSingle();
+  const r = await desativarTipoDeAgendamento(
+    createAdminClient(),
+    { organizationId: authz.organizationId, actor: authz.actor, apiTokenId: authz.apiTokenId ?? null, t },
+    lido.data,
+  );
+  if (!r.ok) return fail(r.code, r.message, r.status, { requestId });
 
-  if (error) return fail("internal_error", error.message, 500, { requestId });
-  if (!data) return fail("not_found", t("Tipo de agendamento não encontrado."), 404, { requestId });
-
-  await audit({
-    actorUserId: autorizado.user.id,
-    action: "agenda.tipo_desativado",
-    organizationId: autorizado.org.orgId,
-    resourceType: "calendar_event_types",
-    resourceId: lido.data.id,
-    metadata: {},
-  });
-  return ok(data, { requestId });
+  return ok(r.data, { requestId });
 }

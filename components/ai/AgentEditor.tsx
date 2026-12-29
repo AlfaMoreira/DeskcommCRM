@@ -1,5 +1,6 @@
 "use client";
 
+import { Field, FieldRow } from "@/components/ui/field";
 import { useTagDeIdioma } from "@/hooks/i18n/useLocaleDeData";
 import * as React from "react";
 import { toast } from "sonner";
@@ -24,6 +25,8 @@ import { useT } from "@/hooks/i18n/useT";
 import {
   AGENT_CONFIG_DEFAULTS,
   AGENT_MODELS,
+  AGENT_VOICE_MODEL_OPTIONS,
+  AGENT_VOICE_OPTIONS,
   agentConfigSchema,
   agentPatchSchema,
   guardrailsSchema,
@@ -173,15 +176,15 @@ export function AgentEditor({ agentId, initialData, readOnly = false }: Props) {
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex items-center justify-between gap-4">
-        <div>
-          <h2 className="text-xl font-semibold tracking-tight">{agent.name}</h2>
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="min-w-0">
+          <h2 className="break-words text-xl font-semibold tracking-tight">{agent.name}</h2>
           <p className="text-xs text-muted-foreground">
             {agent.is_default ? `${t("Agent default")} · ` : ""}
             {t("Criado em")} {new Date(agent.created_at).toLocaleDateString(tagDoIdioma)}
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Button variant="outline" onClick={handleReset} disabled={!dirty || disabled}>
             {t("Descartar")}
           </Button>
@@ -196,6 +199,7 @@ export function AgentEditor({ agentId, initialData, readOnly = false }: Props) {
           <TabsTrigger value="general">{t("Geral")}</TabsTrigger>
           <TabsTrigger value="model">{t("Modelo")}</TabsTrigger>
           <TabsTrigger value="rag">RAG</TabsTrigger>
+          {agent.channel === "voice" && <TabsTrigger value="voz">{t("Voz")}</TabsTrigger>}
           <TabsTrigger value="guardrails">Guardrails</TabsTrigger>
         </TabsList>
 
@@ -240,25 +244,33 @@ export function AgentEditor({ agentId, initialData, readOnly = false }: Props) {
 
         <TabsContent value="model">
           <Card className="space-y-4 p-4">
-            <div className="space-y-1">
-              <Label>{t("Modelo")}</Label>
-              <Select
-                value={formState.model}
-                onValueChange={(v) => patchForm({ model: v as AgentModel })}
-                disabled={disabled}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {AGENT_MODELS.map((m) => (
-                    <SelectItem key={m} value={m}>
-                      {m}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+            {agent.channel === "voice" ? (
+              <p className="rounded-md bg-muted/40 p-3 text-xs text-muted-foreground">
+                {t(
+                  "Este agente fala pela Realtime API da OpenAI -- o modelo de voz se escolhe na aba Voz, não aqui.",
+                )}
+              </p>
+            ) : (
+              <div className="space-y-1">
+                <Label>{t("Modelo")}</Label>
+                <Select
+                  value={formState.model}
+                  onValueChange={(v) => patchForm({ model: v as AgentModel })}
+                  disabled={disabled}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {AGENT_MODELS.map((m) => (
+                      <SelectItem key={m} value={m}>
+                        {m}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            )}
 
             <SystemPromptEditor
               value={formState.system_prompt}
@@ -266,9 +278,8 @@ export function AgentEditor({ agentId, initialData, readOnly = false }: Props) {
               disabled={disabled}
             />
 
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-              <div className="space-y-1">
-                <Label>Temperature (0–2)</Label>
+            <FieldRow cols={3} desde="md">
+              <Field label={t("Temperatura (0–2)")}>
                 <Input
                   type="number"
                   step="0.05"
@@ -278,9 +289,8 @@ export function AgentEditor({ agentId, initialData, readOnly = false }: Props) {
                   onChange={(e) => patchConfig({ temperature: Number(e.target.value) })}
                   disabled={disabled}
                 />
-              </div>
-              <div className="space-y-1">
-                <Label>Max tokens (64–4096)</Label>
+              </Field>
+              <Field label={t("Máximo de tokens (64–4096)")}>
                 <Input
                   type="number"
                   step="1"
@@ -290,9 +300,8 @@ export function AgentEditor({ agentId, initialData, readOnly = false }: Props) {
                   onChange={(e) => patchConfig({ max_tokens: Number(e.target.value) })}
                   disabled={disabled}
                 />
-              </div>
-              <div className="space-y-1">
-                <Label>{t("Janela de contexto (msgs, 1–50)")}</Label>
+              </Field>
+              <Field label={t("Janela de contexto (msgs, 1–50)")}>
                 <Input
                   type="number"
                   step="1"
@@ -304,16 +313,24 @@ export function AgentEditor({ agentId, initialData, readOnly = false }: Props) {
                   }
                   disabled={disabled}
                 />
-              </div>
-            </div>
+              </Field>
+            </FieldRow>
           </Card>
         </TabsContent>
 
         <TabsContent value="rag">
           <Card className="space-y-4 p-4">
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            {/* Havia um terceiro campo aqui — o limiar de confiança, com o
+                rótulo em inglês, prometendo passar a conversa para uma
+                pessoa quando a resposta ficasse abaixo dele. Saiu
+                (issue #1660): o único leitor da chave era o bloco G3 do
+                worker legado, inalcançável desde que
+                `elegivelParaWorkerLegado()` passou a devolver `false`
+                (07/09). Botão que não controla nada é pior que botão
+                ausente — ver tests/unit/controle-confidence-threshold-nao-miente.test.ts. */}
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               <div className="space-y-1">
-                <Label>Top K (1–20)</Label>
+                <Label>{t("Trechos buscados (1–20)")}</Label>
                 <Input
                   type="number"
                   step="1"
@@ -325,7 +342,7 @@ export function AgentEditor({ agentId, initialData, readOnly = false }: Props) {
                 />
               </div>
               <div className="space-y-1">
-                <Label>Similarity threshold (0–1)</Label>
+                <Label>{t("Limiar de semelhança (0–1)")}</Label>
                 <Input
                   type="number"
                   step="0.01"
@@ -338,28 +355,94 @@ export function AgentEditor({ agentId, initialData, readOnly = false }: Props) {
                   disabled={disabled}
                 />
               </div>
-              <div className="space-y-1">
-                <Label>Confidence threshold (0–1)</Label>
-                <Input
-                  type="number"
-                  step="0.01"
-                  min={0}
-                  max={1}
-                  value={formState.config.confidence_threshold}
-                  onChange={(e) =>
-                    patchConfig({ confidence_threshold: Number(e.target.value) })
-                  }
-                  disabled={disabled}
-                />
-              </div>
             </div>
             <p className="text-xs text-muted-foreground">
               {t(
-                "Top K = quantos trechos buscar. Similarity threshold = mínimo de relevância (cosine). Confidence = limiar abaixo do qual o agent escala para humano.",
+                "Top K = quantos trechos buscar. Similarity threshold = mínimo de relevância (cosine).",
               )}
             </p>
           </Card>
         </TabsContent>
+
+        {agent.channel === "voice" && (
+          <TabsContent value="voz">
+            <Card className="space-y-4 p-4">
+              <div className="space-y-1">
+                <Label>{t("Modelo de voz")}</Label>
+                <Select
+                  value={formState.config.voice_model}
+                  onValueChange={(v) => patchConfig({ voice_model: v as AgentConfig["voice_model"] })}
+                  disabled={disabled}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {AGENT_VOICE_MODEL_OPTIONS.map((m) => (
+                      <SelectItem key={m} value={m}>
+                        {m}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                <div className="space-y-1">
+                  <Label>{t("Voz do modelo")}</Label>
+                  <Select
+                    value={formState.config.voice}
+                    onValueChange={(v) => patchConfig({ voice: v as AgentConfig["voice"] })}
+                    disabled={disabled}
+                  >
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {AGENT_VOICE_OPTIONS.map((v) => (
+                        <SelectItem key={v} value={v}>
+                          {v}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1">
+                  <Label>{t("Velocidade da fala (0,25–1,5)")}</Label>
+                  <Input
+                    type="number"
+                    step="0.05"
+                    min={0.25}
+                    max={1.5}
+                    value={formState.config.voice_speed}
+                    onChange={(e) => patchConfig({ voice_speed: Number(e.target.value) })}
+                    disabled={disabled}
+                  />
+                </div>
+              </div>
+              <p className="text-xs text-muted-foreground">
+                {t(
+                  "1,0 é a velocidade padrão do modelo — abaixo disso fala mais devagar, acima fala mais rápido. Vale a partir da próxima ligação.",
+                )}
+              </p>
+              <div className="space-y-1 border-t pt-4">
+                <div className="flex items-center gap-3">
+                  <Switch
+                    id="agenda_na_ligacao"
+                    checked={formState.config.agenda_na_ligacao}
+                    onCheckedChange={(v) => patchConfig({ agenda_na_ligacao: v })}
+                    disabled={disabled}
+                  />
+                  <Label htmlFor="agenda_na_ligacao">{t("Marcar e remarcar horários na ligação")}</Label>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  {t(
+                    "Ligado, o agente consulta a agenda e marca ou remarca horários enquanto fala com o cliente. Antes de gravar, ele lê o dia e a hora e só marca depois que a pessoa disser sim. Vale só quando o número de quem ligou está no cadastro. Desligado, o agente não mexe na agenda.",
+                  )}
+                </p>
+              </div>
+            </Card>
+          </TabsContent>
+        )}
 
         <TabsContent value="guardrails">
           <Card className="p-4">

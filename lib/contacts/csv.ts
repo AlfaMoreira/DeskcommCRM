@@ -1,4 +1,16 @@
+import { perfilDoPais, type DocumentoDoTitular } from "@/lib/legal/perfil-do-pais";
 import { normalizePhoneBR } from "@/lib/webhooks/inbound";
+import { normalizarTags } from "@/lib/contacts/tag-normalizada";
+import { decodificarBytesDeTexto, parseCsvComLinhas } from "@/lib/csv/texto";
+
+export {
+  CSV_MAX_BYTES,
+  CSV_MAX_DATA_ROWS,
+  decodificarBytesDeTexto,
+  parseCsvComLinhas,
+  type BytesDecodificados,
+} from "@/lib/csv/texto";
+
 /**
  * Parser de CSV para importação de contatos — RFC 4180, zero dependências.
  *
@@ -11,105 +23,24 @@ import { normalizePhoneBR } from "@/lib/webhooks/inbound";
  * ensina a exportar como CSV — recusa abata melhor que meia-parse.
  */
 
-/** Máximo defensivo: arquivo maior que isso é recusado antes do parse. */
 /**
- * Os BYTES do upload viram texto — e o arquivo que não é texto é RECUSADO.
+ * O mesmo, com a frase da tela de importação de planilha.
  *
- * `File.text()` decodifica sempre como UTF-8. O Excel em português exporta
- * cp1252 por padrão, e o desfecho dependia de onde estava o acento (issue #483):
- *
- *   acento nos DADOS      -> IMPORTAVA, com `nome = "A��o C�nica �"`
- *   acento no CABEÇALHO   -> 422 "Encontrei: C�digo, Produto, Pre�o, Marca."
- *
- * O segundo falha fechado e até é didático. O primeiro falha ABERTO: entra lixo
- * no catálogo sem um erro sequer, e é esse nome que o agente lê para o cliente.
- *
- * O desempate não é detecção de charset, é uma prova: `TextDecoder("utf-8")` só
- * produz U+FFFD quando o byte-stream NÃO é UTF-8 válido. Ausência de U+FFFD é
- * prova de que UTF-8 é a leitura certa.
- *
- * ⚠️ MAS A PRESENÇA NÃO É PROVA DO CONTRÁRIO, e a primeira versão disto tratava
- * como se fosse — a decisão era por ARQUIVO sobre um sinal por BYTE, sem
- * proporção. Um único byte inválido no meio de um arquivo perfeitamente UTF-8
- * (a aspa curva do Word, 0x92, sobra comum de copiar-colar) jogava as 500 linhas
- * boas para o `windows-1252`. Medido, com as funções deste arquivo:
- *
- *   arquivo limpo          → utf-8         "Ação" corretos=500  mojibake=  0
- *   + 1 byte 0x92 no meio  → windows-1252  "Ação" corretos=  0  mojibake=500
- *   antes deste arquivo    → "Ação" corretos=500, com U+FFFD=1
- *
- * Ou seja: no caminho do byte solto, a versão anterior a `file.text()` era
- * MELHOR — ela corrompia um caractere, não o arquivo. E o `upsert` por
- * `(organization_id, codigo)` sobrescreve os nomes bons que já estavam no
- * catálogo, com `erros: []` e 200 OK.
- *
- * A prova certa é a DENSIDADE, porque as duas causas ficam a três ordens de
- * grandeza de distância. Medido no mesmo texto de 500 linhas:
- *
- *   latin-1 de verdade (o que este arquivo conserta) → 1 U+FFFD a cada     5 bytes
- *   UTF-8 com 1 byte inválido                        → 1 U+FFFD a cada 11.392
- *   misto: 499 linhas UTF-8 + 1 linha latin-1        → 1 U+FFFD a cada  5.692
- *
- * `MAX_BYTES_POR_SUBSTITUICAO` fica no meio dessa distância, e é generoso de
- * propósito: errar para o lado do UTF-8 corrompe um caractere; errar para o
- * outro corrompe o arquivo inteiro. Os dois erros não custam o mesmo.
- *
- * O `windows-1252` "consegue" ler qualquer byte, então cair nele sem olhar o
- * resultado transformaria um .xlsx renomeado em 300 produtos de nome ilegível.
- * Por isso a segunda leitura é CONFERIDA: byte de controle (fora de TAB, CR e
- * LF) não aparece em CSV de verdade, e aí o arquivo é recusado com a mesma
- * instrução que a tela já dá.
- *
- * O que isto NÃO alcança, e está escrito para ninguém supor: o mojibake da
- * ORIGEM — "AÃ§Ã£o", UTF-8 já gravado como latin-1 pelo sistema que gerou a
- * planilha — é UTF-8 VÁLIDO, não tem U+FFFD nenhum, e passa limpo. É outro
- * defeito, com outra evidência.
+ * A decisão não mora aqui: este é o CSV sobre a regra acima — a leitura que as
+ * rotas de contatos, leads e produtos chamam. Ele continua sendo o nome público
+ * que o #483 deixou; a regra é que passou a ter nome de gente.
  */
-/**
- * A partir de quantos bytes por substituição o arquivo deixa de ser "latin-1" e
- * passa a ser "UTF-8 com um byte ruim".
- *
- * 100 fica entre as duas causas medidas (5 e 5.692 bytes por U+FFFD) com folga
- * de mais de uma ordem de grandeza para cada lado — não é um número escolhido
- * para caber num caso, é o meio de um vale largo.
- */
-const MAX_BYTES_POR_SUBSTITUICAO = 100;
-
-export function decodificarCsv(bytes: ArrayBuffer | Uint8Array): { texto: string } | { erro: string } {
-  const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-
-  const utf8 = new TextDecoder("utf-8").decode(buf);
-  const substituicoes = (utf8.match(/\uFFFD/g) ?? []).length;
-  // Sem nenhuma: UTF-8 válido, e a prova é completa.
-  if (substituicoes === 0) return { texto: semBom(utf8) };
-  // Com poucas: é UTF-8 com sujeira pontual, não outro charset. Trocar de
-  // decoder aqui estragaria o arquivo inteiro para consertar um caractere.
-  if (buf.byteLength / substituicoes > MAX_BYTES_POR_SUBSTITUICAO) {
-    return { texto: semBom(utf8) };
-  }
-
-  const latin = new TextDecoder("windows-1252").decode(buf);
-  // eslint-disable-next-line no-control-regex -- é exatamente o que se procura
-  if (/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(latin)) {
+export function decodificarCsv(
+  bytes: ArrayBuffer | Uint8Array,
+): { texto: string } | { erro: string } {
+  const decodificado = decodificarBytesDeTexto(bytes);
+  if ("binario" in decodificado) {
     return {
-      erro:
-        "Este arquivo não parece ser um CSV de texto. No Excel use “Salvar como” → “CSV UTF-8 (delimitado por vírgulas)”.",
+      erro: "Este arquivo não parece ser um CSV de texto. No Excel use “Salvar como” → “CSV UTF-8 (delimitado por vírgulas)”.",
     };
   }
-  return { texto: semBom(latin) };
+  return decodificado;
 }
-
-/** O BOM vira caractere invisível no primeiro cabeçalho e cria coluna fantasma. */
-function semBom(texto: string): string {
-  return texto.charCodeAt(0) === 0xfeff ? texto.slice(1) : texto;
-}
-
-export const CSV_MAX_BYTES = 5 * 1024 * 1024;
-
-/** Teto de linhas de dados por importação (protege o round-trip do handler). */
-export const CSV_MAX_DATA_ROWS = 500;
-
-const DELIMITERS = [",", ";", "\t"] as const;
 
 /**
  * Parseia CSV RFC 4180: campos entre aspas com vírgula/quebra dentro, aspas
@@ -118,81 +49,7 @@ const DELIMITERS = [",", ";", "\t"] as const;
  * ponto-e-vírgula e tabulação — Excel pt-BR exporta com ";".
  */
 export function parseCsv(raw: string): string[][] {
-  const text = raw.replace(/^\uFEFF/, "");
-  const delimiter = detectDelimiter(text);
-
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let field = "";
-  let inQuotes = false;
-  let i = 0;
-
-  while (i < text.length) {
-    const ch = text[i]!;
-    if (inQuotes) {
-      if (ch === '"') {
-        if (text[i + 1] === '"') {
-          field += '"';
-          i += 2;
-          continue;
-        }
-        inQuotes = false;
-        i += 1;
-        continue;
-      }
-      field += ch;
-      i += 1;
-      continue;
-    }
-    if (ch === '"' && field === "") {
-      inQuotes = true;
-      i += 1;
-      continue;
-    }
-    if (ch === delimiter) {
-      row.push(field);
-      field = "";
-      i += 1;
-      continue;
-    }
-    if (ch === "\r" || ch === "\n") {
-      if (ch === "\r" && text[i + 1] === "\n") i += 1;
-      row.push(field);
-      rows.push(row);
-      row = [];
-      field = "";
-      i += 1;
-      continue;
-    }
-    field += ch;
-    i += 1;
-  }
-  // Última linha sem quebra final ainda precisa entrar.
-  if (field !== "" || row.length > 0) {
-    row.push(field);
-    rows.push(row);
-  }
-  return rows.filter((r) => !(r.length === 1 && r[0] === ""));
-}
-
-function detectDelimiter(text: string): string {
-  const firstLine = text.split(/\r\n|\r|\n/, 1)[0] ?? "";
-  let best: string = DELIMITERS[0];
-  let bestCount = -1;
-  for (const d of DELIMITERS) {
-    // Conta apenas fora de aspas — vírgula dentro de "Silva, Maria" não é delimitador.
-    let count = 0;
-    let inQuotes = false;
-    for (const ch of firstLine) {
-      if (ch === '"') inQuotes = !inQuotes;
-      else if (ch === d && !inQuotes) count += 1;
-    }
-    if (count > bestCount) {
-      best = d;
-      bestCount = count;
-    }
-  }
-  return best;
+  return parseCsvComLinhas(raw).map((linha) => linha.cells);
 }
 
 // ---------------------------------------------------------------------------
@@ -200,18 +57,40 @@ function detectDelimiter(text: string): string {
 // ---------------------------------------------------------------------------
 
 /**
- * Aceita apelidos pt-BR/en porque a planilha é feita por humano: quem importa
- * tem "Telefone" no Excel, não "phone_number". Acento/caixa/separador são
- * normalizados ("Data de Nascimento" → data_de_nascimento).
+ * Aceita apelidos pt-BR/en/es porque a planilha é feita por humano: quem importa
+ * tem "Telefone" (ou "Teléfono") no Excel, não "phone_number". Acento/caixa/
+ * separador são normalizados ("Data de Nascimento" → data_de_nascimento,
+ * "Fecha de nacimiento" → fecha_de_nacimiento). Os de espanhol cumprem o que a
+ * tela de importação promete a quem a usa nesse idioma.
  */
 const HEADER_ALIASES: Record<string, readonly string[]> = {
-  name: ["name", "nome", "cliente"],
-  display_name: ["display_name", "apelido", "nome_de_exibicao"],
-  email: ["email", "e_mail"],
-  phone_number: ["phone_number", "telefone", "whatsapp", "celular", "fone"],
+  name: ["name", "nome", "cliente", "nombre"],
+  display_name: ["display_name", "apelido", "nome_de_exibicao", "apodo", "nombre_para_mostrar"],
+  email: ["email", "e_mail", "correo", "correo_electronico"],
+  phone_number: ["phone_number", "telefone", "whatsapp", "celular", "fone", "telefono", "movil"],
   cpf: ["cpf"],
-  birthdate: ["birthdate", "nascimento", "data_de_nascimento", "aniversario"],
+  birthdate: [
+    "birthdate",
+    "nascimento",
+    "data_de_nascimento",
+    "aniversario",
+    "nacimiento",
+    "fecha_de_nacimiento",
+    "cumpleanos",
+  ],
   tags: ["tags", "etiquetas", "grupos"],
+  /**
+   * Endereço (#3494). Quem importa traz a planilha do cliente, não o nosso
+   * vocabulário: os apelidos são os que aparecem no Excel em português e em
+   * espanhol, e o NOME do campo continua o da coluna do banco.
+   */
+  zip_code: ["zip_code", "cep", "codigo_postal", "codigo_postal_cep", "postal_code", "zip"],
+  street: ["street", "rua", "logradouro", "endereco", "calle", "direccion"],
+  number: ["number", "numero", "num"],
+  complement: ["complement", "complemento", "apto", "apartamento"],
+  district: ["district", "bairro", "barrio", "neighborhood", "colonia"],
+  city: ["city", "cidade", "ciudad", "municipio"],
+  state: ["state", "uf", "estado", "provincia"],
 };
 
 function normalizaHeader(h: string): string {
@@ -228,17 +107,29 @@ function normalizaHeader(h: string): string {
  * Retorna null com o motivo quando o cabeçalho não traz NENHUM identificador
  * (telefone/e-mail) — sem isso nada importável existe, e falhar aberto é
  * melhor que criar 300 contatos vazios.
+ *
+ * `documento` é o documento do TITULAR no país da organização
+ * (`lib/legal/perfil-do-pais.ts`): quem importa no Brasil tem "CPF" no Excel, e
+ * no país do perfil tem o nome local ("Bilhete de Identidade", "Documento"). A
+ * coluna do banco continua `cpf` em todos os casos — o vocabulário de TELA
+ * muda, o schema não. Ausente, vale o perfil brasileiro (o de antes).
  */
 export function mapHeader(
   header: string[],
   t?: (text: string) => string,
+  documento?: DocumentoDoTitular,
 ): { indices: Record<string, number>; motivo: string | null } {
   const _t = t || ((x) => x);
+  const doc = documento ?? perfilDoPais(null).documento;
+  const aliases: Record<string, readonly string[]> = {
+    ...HEADER_ALIASES,
+    cpf: [...(HEADER_ALIASES.cpf ?? []), ...doc.apelidosDoCabecalho],
+  };
   const indices: Record<string, number> = {};
   header.forEach((rawCell, idx) => {
     const cell = normalizaHeader(rawCell);
-    for (const [campo, aliases] of Object.entries(HEADER_ALIASES)) {
-      if (aliases.includes(cell) && indices[campo] === undefined) {
+    for (const [campo, lista] of Object.entries(aliases)) {
+      if (lista.includes(cell) && indices[campo] === undefined) {
         indices[campo] = idx;
         break;
       }
@@ -263,6 +154,14 @@ export interface LinhaNormalizada {
   cpf?: string;
   birthdate?: string;
   tags?: string[];
+  /** Endereço (#3494) — os MESMOS nomes das colunas de `contacts`/`companies`. */
+  zip_code?: string;
+  street?: string;
+  number?: string;
+  complement?: string;
+  district?: string;
+  city?: string;
+  state?: string;
 }
 
 /**
@@ -322,8 +221,14 @@ export function mapLinha(
   cells: string[],
   indices: Record<string, number>,
   t?: (text: string) => string,
+  documento?: DocumentoDoTitular,
+  /** O exemplo de telefone do PAÍS da organização; sem ele, a mensagem de erro
+   *  ensinava o DDI brasileiro a quem importa uma planilha de Lisboa. */
+  telefoneExemplo?: string,
 ): { contato: LinhaNormalizada; motivo: string | null } {
   const _t = t || ((x) => x);
+  const doc = documento ?? perfilDoPais(null).documento;
+  const exemploDeTelefone = telefoneExemplo ?? perfilDoPais(null).telefoneExemplo;
   const get = (campo: string): string => {
     const idx = indices[campo];
     return idx === undefined ? "" : (cells[idx] ?? "").trim();
@@ -338,7 +243,8 @@ export function mapLinha(
 
   const email = get("email");
   if (email !== "") {
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    // No domínio, o ponto lido é o primeiro depois do caractere inicial.
+    if (!/^[^\s@]+@[^\s@][^\s@.]*\.[^\s@]+$/.test(email)) {
       return { contato: {}, motivo: _t("e-mail inválido: ") + `"${email}"` };
     }
     contato.email = email;
@@ -353,7 +259,8 @@ export function mapLinha(
         motivo:
           _t("telefone inválido: ") +
           `"${phoneRaw}"` +
-          _t(" (use DDI+DDD+número, ex.: +5511999998888)"),
+          _t(" (use o número com o código do país, por exemplo ") +
+          `${exemploDeTelefone})`,
       };
     }
     contato.phone_number = phone;
@@ -363,7 +270,12 @@ export function mapLinha(
     return { contato: {}, motivo: _t("linha sem telefone nem e-mail") };
   }
 
-  const cpf = get("cpf").replace(/\D/g, "");
+  // O documento é normalizado pelo PERFIL do país, e não por `replace(/\D/g,"")`:
+  // no Brasil a regra é manter os 11 dígitos (o mod-11 confere depois), mas o
+  // documento de outro país pode ter LETRA no meio — o `\D` apagava a letra e
+  // gravava um valor que não é o documento de ninguém (medido na issue #1033:
+  // `003862011LA042` virava `003862011042`). O perfil sabe o que preservar.
+  const cpf = doc.normaliza(get("cpf"));
   if (cpf !== "") contato.cpf = cpf;
 
   const birthdateRaw = get("birthdate");
@@ -380,12 +292,31 @@ export function mapLinha(
 
   const tagsRaw = get("tags");
   if (tagsRaw !== "") {
-    const tags = tagsRaw
-      .split(/[;|]/)
-      .map((t) => t.trim())
-      .filter(Boolean)
-      .slice(0, 20);
+    // Caixa baixa e sem repetição pela MESMA regra da ficha e da API, para o
+    // filtro casar; o teto de 20 marcadores segue aqui (issue #1224).
+    const tags = normalizarTags(tagsRaw.split(/[;|]/)).slice(0, 20);
     if (tags.length > 0) contato.tags = tags;
+  }
+
+  // ─── ENDEREÇO (#3494) ────────────────────────────────────────────────────
+  //
+  // Sem validação de formato, de propósito: as colunas são texto livre desde a
+  // 9041 (o produto atende fora do Brasil, e o CEP não é o único código
+  // postal). O corte de 200 é o mesmo das colunas de nome da ficha; o `state`
+  // cabe em 2 letras no Brasil, mas o import não impõe tamanho — quem importa
+  // um endereço de Portugal não deve ter a linha recusada.
+  const endereco = [
+    "zip_code",
+    "street",
+    "number",
+    "complement",
+    "district",
+    "city",
+    "state",
+  ] as const;
+  for (const campo of endereco) {
+    const valor = get(campo);
+    if (valor !== "") contato[campo] = valor.slice(0, 200);
   }
 
   return { contato, motivo: null };

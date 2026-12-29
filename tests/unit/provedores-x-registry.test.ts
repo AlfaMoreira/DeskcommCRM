@@ -89,6 +89,14 @@ describe("forma de cada provedor", () => {
   });
 });
 
+describe("a Anthropic diz o que a chave dela cobre (#7022)", () => {
+  it("cita a Leitura direta e o que pede outra chave", () => {
+    const texto = PROVEDOR_POR_ID.get("anthropic")?.quandoUsar ?? "";
+    expect(texto).toContain("basta no modo Leitura direta");
+    expect(texto).toMatch(/Busca por assunto.*áudios.*outra chave/);
+  });
+});
+
 describe("o endpoint próprio chega até a fábrica", () => {
   it("a fábrica da OpenRouter aceita o terceiro argumento", () => {
     // A assinatura precisa aceitar baseUrl, senão `ai_purpose_bindings.base_url`
@@ -246,7 +254,15 @@ describe("a corrente inteira: lista × execução × tela", () => {
     const recusados: string[] = [];
     for (const id of IDS_DE_PROVEDOR) {
       try {
-        buildModel(id, "chave-de-teste", "modelo/qualquer");
+        // `custom` nasce com o ENDEREÇO na credencial (base_url): sem ele o
+        // ensaio é recusado de propósito — provar contra o endpoint da OpenAI
+        // com a chave de um gateway privado seria mentir nos dois sentidos.
+        buildModel(
+          id,
+          "chave-de-teste",
+          "modelo/qualquer",
+          id === "custom" ? "https://gateway.exemplo/v1" : undefined,
+        );
       } catch {
         recusados.push(id);
       }

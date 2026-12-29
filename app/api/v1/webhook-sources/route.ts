@@ -27,7 +27,6 @@ import {
   type DepsDaOperacao,
 } from "@/lib/operacao/entradas-automaticas";
 import { createWebhookSourceSchema } from "@/lib/schemas";
-import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { encryptWebhookSecret } from "@/lib/webhooks/secrets";
 import { traduzir } from "@/lib/i18n/dicionario";
@@ -39,7 +38,9 @@ export async function GET(): Promise<Response> {
   const authz = await requireRole("manager", { requestId, resource: "webhook_sources" });
   if (!authz.ok) return authz.response;
 
-  const supabase = await createClient();
+  // `has_secret` sai de colunas que só o servidor lê (migration 9794); o papel foi conferido
+  // acima e a operação filtra a organização.
+  const supabase = createAdminClient();
   try {
     const entradas = await listarEntradasAutomaticas({
       supabase,
@@ -92,7 +93,7 @@ export async function POST(req: NextRequest): Promise<Response> {
     }
   }
 
-  const supabase = await createClient();
+  const supabase = createAdminClient();
   const deps: DepsDaOperacao = {
     supabase,
     organizationId: authz.org.orgId,
@@ -107,6 +108,7 @@ export async function POST(req: NextRequest): Promise<Response> {
       default_stage_id: parsed.data.default_stage_id,
       redirect_to: parsed.data.redirect_to ?? null,
       field_map: parsed.data.field_map,
+      form_fields: parsed.data.form_fields,
       secret_encrypted: secretEncrypted,
     });
     return ok(criada, { requestId, status: 201 });
